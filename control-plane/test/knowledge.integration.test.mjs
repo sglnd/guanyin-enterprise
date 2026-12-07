@@ -122,11 +122,29 @@ test(
       await k.detail(b, pub);
       await assert.rejects(k.grant(a, pub, { userId: c.id }));
       await assert.rejects(k.upload(b, pub, "x.txt", Buffer.from("内容")));
+      const sectionCalls = [];
+      let failSecondSection = true;
       model = http.createServer(async (req, res) => {
         let raw = "";
         for await (const x of req) raw += x;
         const body = JSON.parse(raw);
         res.setHeader("content-type", "application/json");
+        const source = body.messages?.at(-1)?.content || "";
+        const marker = source.match(/[甲乙]段测试标记/)?.[0];
+        if (marker) {
+          sectionCalls.push(marker);
+          if (marker === "乙段测试标记" && failSecondSection) {
+            res.writeHead(504).end();
+            return;
+          }
+          const content = `## ${marker}的整理结果`;
+          res.end(JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({
+              content, quotes: [marker], summary: marker, keywords: [marker],
+            }) } }],
+          }));
+          return;
+        }
         res.end(
           JSON.stringify(
             req.url === "/embeddings"
@@ -221,6 +239,35 @@ test(
       assert.equal(readiness.chat.state, "available");
       assert.equal(readiness.embedding.dimensions, 2);
       await assert.rejects(k.modelStatus(b, pub, true), /权限/);
+      const multipart = await k.upload(
+        a,
+        personal,
+        "分段处理.md",
+        Buffer.from(`甲段测试标记${"甲".repeat(1500)}。\n\n乙段测试标记${"乙".repeat(1500)}。`),
+      );
+      await k.tick();
+      const failed = (await k.detail(a, personal)).documents.find((d) => d.id === multipart.id);
+      assert.equal(failed.state, "failed");
+      assert.match(failed.error, /第 2\/2 段.*504/);
+      assert.deepEqual(failed.model_info.draftProgress, { completed: 1, total: 2 });
+      assert.equal(failed.draft, null);
+      assert(!Object.hasOwn(failed, "draft_checkpoint"));
+
+      failSecondSection = false;
+      const restoredWorker = new Knowledge(pool, { root });
+      restoredWorker.models = k.models;
+      await k.queue(a, personal, multipart.id, {});
+      await restoredWorker.tick();
+      const recovered = (await k.detail(a, personal)).documents.find((d) => d.id === multipart.id);
+      assert.equal(recovered.state, "review");
+      assert.equal(recovered.draft, "## 甲段测试标记的整理结果\n\n## 乙段测试标记的整理结果");
+      assert.deepEqual(recovered.quotes, ["甲段测试标记", "乙段测试标记"]);
+      assert.deepEqual(sectionCalls, ["甲段测试标记", "乙段测试标记", "乙段测试标记"]);
+      assert.equal((await pool.query(
+        "SELECT draft_checkpoint FROM knowledge_versions WHERE document_id=$1 AND version=1",
+        [multipart.id],
+      )).rows[0].draft_checkpoint, null);
+      await k.remove(a, personal, multipart.id);
       const uploadId = randomUUID(),
         uploadOptions = {
           strategy: "fixed",

@@ -1,10 +1,14 @@
+import { knowledgeFileLimitMb } from "./app-knowledge-limits.js";
+
 export function validateUploadFile(file) {
   if (!file.name || file.name.length > 120 || /[\/\\\x00-\x1f]/.test(file.name))
     return "文件名无效或超过 120 字";
   if (!/\.(docx|xlsx|pdf|txt|md)$/i.test(file.name))
     return "不支持的格式，请选择 DOCX、XLSX、PDF、TXT 或 Markdown";
   if (!file.size) return "文件为空";
-  if (file.size > 10485760) return "文件超过 10MB";
+  const limitMb = knowledgeFileLimitMb(file.name);
+  if (file.size > limitMb * 1024 * 1024)
+    return `文件超过 ${limitMb}MB`;
   return "";
 }
 export function newUploadId() {

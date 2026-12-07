@@ -1,3 +1,5 @@
+import { spreadsheetSections } from "./knowledge-spreadsheet.mjs";
+import { knowledgeFileLimitMb } from "./public/app-knowledge-limits.js";
 import {
   initializeVectors,
   ensureVectorIndex,
@@ -7,7 +9,6 @@ import {
   processingOptions,
   savedOptions,
   splitContent,
-  cleanContent,
   metadataFields,
   generationPolicy,
 } from "./knowledge-processing.mjs";
@@ -76,6 +77,7 @@ export class Knowledge {
  ALTER TABLE knowledge_versions ADD COLUMN IF NOT EXISTS summary text;
  ALTER TABLE knowledge_versions ADD COLUMN IF NOT EXISTS keywords jsonb NOT NULL DEFAULT '[]';
  ALTER TABLE knowledge_versions ADD COLUMN IF NOT EXISTS phase text;
+ ALTER TABLE knowledge_versions ADD COLUMN IF NOT EXISTS draft_checkpoint jsonb;
  CREATE TABLE IF NOT EXISTS knowledge_upload_requests(id uuid PRIMARY KEY,actor uuid NOT NULL,library_id uuid NOT NULL,document_id uuid NOT NULL,version integer NOT NULL,fingerprint text NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
  CREATE OR REPLACE FUNCTION knowledge_version_timestamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at=now(); RETURN NEW; END $$;
  DROP TRIGGER IF EXISTS knowledge_version_changed ON knowledge_versions;
@@ -445,10 +447,12 @@ export class Knowledge {
       !filename ||
       filename.length > 120 ||
       /[\/\\\x00-\x1f]/.test(filename) ||
-      bytes.length > 10 * 1024 * 1024 ||
       !bytes.length
     )
-      fail(400, "文件名无效或文件超过 10MB");
+      fail(400, "文件名无效或文件为空");
+    const limitMb = knowledgeFileLimitMb(filename);
+    if (bytes.length > limitMb * 1024 * 1024)
+      fail(413, `文件超过 ${limitMb}MB，请压缩或拆分后重试`);
     if (!/\.(docx|xlsx|pdf|txt|md)$/i.test(filename))
       fail(400, "验证版支持 DOCX、XLSX、文本 PDF、TXT、Markdown");
     let options;
@@ -773,6 +777,139 @@ export class Knowledge {
     );
     return { results };
   }
+  async draftDocument(job, cfg, source, options, sheets) {
+    const spreadsheet = Boolean(sheets);
+    const sections = spreadsheet
+      ? spreadsheetSections(sheets)
+      : splitContent(source, {
+          strategy: "structured",
+          chunkSize: 2000,
+          overlap: 0,
+          cleanText: options.cleanText,
+        }).filter((text) => text.trim()).map((text) => ({ text }));
+    const total = sections.length;
+    if (!total) fail(422, "未提取到可整理的正文");
+    const sourceFooters = sections.map(({ locations }) =>
+      locations ? `\n\n来源范围：${locations.join("；")}` : "",
+    );
+    const footerSize = sourceFooters.reduce((size, footer) => size + footer.length, 0);
+    const maxCharacters = Math.floor((30000 - footerSize) / total) - 2;
+    if (maxCharacters < 1) fail(413, "表格来源信息过长，请按工作表拆分后重试");
+    const generationKey = createHash("sha256")
+      .update(JSON.stringify([1, cfg.chatProvider, cfg.chatModel, options.generateMetadata, spreadsheet ? sections : sections.map(({ text }) => text)]))
+      .digest("hex");
+    const completed =
+      job.draft_checkpoint?.generationKey === generationKey
+        ? job.draft_checkpoint.completed
+        : [];
+    const attempts = completed.flatMap((section) => section.attempts);
+    const saveProgress = async () => {
+      const { rowCount } = await this.pool.query(
+        `UPDATE knowledge_versions v SET phase='drafting', source=$6, draft_checkpoint=$4,
+                model_info=COALESCE(v.model_info,'{}'::jsonb)||jsonb_build_object('draftProgress',$5::jsonb)
+         FROM knowledge_documents d JOIN knowledge_libraries k ON k.id=d.library_id
+         WHERE v.document_id=$1 AND v.version=$2 AND v.lease=$3 AND v.state='running'
+           AND d.id=v.document_id AND d.current_version=v.version AND NOT d.deleted AND NOT k.deleted`,
+        [
+          job.document_id,
+          job.version,
+          job.lease,
+          JSON.stringify({ generationKey, completed }),
+          JSON.stringify({ completed: completed.length, total }),
+          source,
+        ],
+      );
+      return rowCount > 0;
+    };
+    if (!(await saveProgress())) return;
+    for (let i = completed.length; i < total; i++) {
+      const section = sections[i].text;
+      let sectionAttempts = [];
+      try {
+        const out = await this.models.draft(cfg, section, {
+          ...options,
+          spreadsheet,
+          section: total > 1 || spreadsheet ? { index: i + 1, total, maxCharacters } : undefined,
+        });
+        sectionAttempts = out._diagnostics?.attempts || [];
+        if (
+          typeof out.content !== "string" ||
+          !out.content.trim() ||
+          out.content.length > (total > 1 || spreadsheet ? maxCharacters : 30000)
+        )
+          fail(502, "模型生成的 Wiki 正文为空、格式无效或超过长度上限");
+        const quotes = spreadsheet ? [] : out.quotes;
+        if (!spreadsheet) {
+          if (!Array.isArray(quotes) || !quotes.length || quotes.length > 5)
+            fail(502, "模型须返回 1～5 条原文引用");
+          if (quotes.some((quote) =>
+            typeof quote !== "string" || !quote.trim() || quote.length > 200,
+          ))
+            fail(502, "模型返回的原文引用为空、格式无效或超过 200 字");
+          if (quotes.some((quote) => !section.includes(quote) || !source.includes(quote)))
+            fail(502, "模型返回的引用与本段原文未逐字匹配");
+        }
+        let metadata;
+        if (options.generateMetadata) {
+          try {
+            metadata = metadataFields(out.summary, out.keywords);
+          } catch {
+            fail(502, "模型摘要或关键词格式校验失败，请重试");
+          }
+        }
+        const recorded = sectionAttempts.map((attempt) => ({
+          ...attempt,
+          section: i + 1,
+        }));
+        completed.push({
+          content: out.content.trim() + sourceFooters[i],
+          quotes,
+          ...metadata,
+          attempts: recorded,
+        });
+        attempts.push(...recorded);
+      } catch (error) {
+        const message =
+          error instanceof KnowledgeError
+            ? error.message
+            : "模型响应读取失败，请检查模型服务连接后重试";
+        const failure = new KnowledgeError(502, `第 ${i + 1}/${total} 段：${message}`);
+        failure.diagnostics = {
+          attempts: [
+            ...attempts,
+            ...(error.diagnostics?.attempts || sectionAttempts).map(
+              (attempt) => ({ ...attempt, section: i + 1 }),
+            ),
+          ],
+        };
+        throw failure;
+      }
+      if (!(await saveProgress())) return;
+    }
+    const takeDistinct = (field, limit) => {
+      const values = new Set();
+      for (let i = 0; i < limit; i++) {
+        for (const section of completed) {
+          if (section[field][i]) values.add(section[field][i]);
+          if (values.size === limit) return [...values];
+        }
+      }
+      return [...values];
+    };
+    const summaryLimit = Math.floor((500 - total + 1) / total);
+    return {
+      draft: completed.map((section) => section.content).join("\n\n"),
+      quotes: takeDistinct("quotes", 5),
+      summary: options.generateMetadata
+        ? completed
+            .map((section) => section.summary.slice(0, summaryLimit).replace(/[\uD800-\uDBFF]$/, ""))
+            .join("\n")
+        : null,
+      keywords: options.generateMetadata ? takeDistinct("keywords", 10) : [],
+      draftDiagnostics: { attempts },
+      draftProgress: { completed: total, total },
+    };
+  }
   async tick() {
     if (this.busy || !this.models) return;
     this.busy = true;
@@ -802,6 +939,7 @@ export class Knowledge {
       }, 20000);
       heartbeat.unref();
       let draftDiagnostics = job.model_info?.draftDiagnostics || null;
+      let draftProgress = job.model_info?.draftProgress || null;
       try {
         const cfg = await this.settings();
         const options = savedOptions(job.processing_options);
@@ -818,52 +956,20 @@ export class Knowledge {
           quotes = job.quotes,
           embeddings = [];
         if (job.stage === "parse") {
-          await progress("parsing");
-          const { parseFileIsolated } = await import(
-            "./knowledge-isolated.mjs"
-          );
-          const parsed = await parseFileIsolated(
-            job.filename,
-            await readFile(join(this.root, job.file_key)),
-          );
-          source = parsed.content;
-          await progress("drafting");
-          const out = await this.models.draft(
-            cfg,
-            options.cleanText ? cleanContent(source) : source,
-            options,
-          );
-          draftDiagnostics = out._diagnostics || null;
-          draft = out.content;
-          quotes = out.quotes;
-          if (
-            typeof draft !== "string" ||
-            !draft.trim() ||
-            draft.length > 30000 ||
-            !Array.isArray(quotes) ||
-            !quotes.length ||
-            quotes.length > 5 ||
-            quotes.some(
-              (q) =>
-                typeof q !== "string" ||
-                !q ||
-                q.length > 200 ||
-                !source.includes(q),
-            )
-          )
-            fail(502, "模型草稿或来源引用校验失败");
-          if (options.generateMetadata) {
-            try {
-              const m = metadataFields(out.summary, out.keywords);
-              summary = m.summary;
-              keywords = m.keywords;
-            } catch {
-              fail(502, "模型摘要或关键词格式校验失败，请重试");
-            }
-          } else {
-            summary = null;
-            keywords = [];
+          let sheets;
+          if (source === null || /\.xlsx$/i.test(job.filename)) {
+            await progress("parsing");
+            const { parseFileIsolated } = await import("./knowledge-isolated.mjs");
+            const parsed = await parseFileIsolated(
+              job.filename,
+              await readFile(join(this.root, job.file_key)),
+            );
+            ({ content: source, sheets } = parsed);
           }
+          const result = await this.draftDocument(job, cfg, source, options, sheets);
+          if (!result) return;
+          ({ draft, quotes, summary, keywords, draftDiagnostics, draftProgress } =
+            result);
         } else {
           await progress("indexing");
           publishParts = chunks(draft, options);
@@ -905,7 +1011,7 @@ export class Knowledge {
             );
           }
           await c.query(
-            "UPDATE knowledge_versions SET source=$4,draft=$5,quotes=$6,state=$7,phase=$7,error=NULL,model_info=$8,summary=$9,keywords=$10 WHERE document_id=$1 AND version=$2 AND lease=$3",
+            "UPDATE knowledge_versions SET source=$4,draft=$5,quotes=$6,state=$7,phase=$7,error=NULL,draft_checkpoint=NULL,model_info=$8,summary=$9,keywords=$10 WHERE document_id=$1 AND version=$2 AND lease=$3",
             [
               job.document_id,
               job.version,
@@ -918,6 +1024,7 @@ export class Knowledge {
                 ...cfg,
                 ruleVersion: 2,
                 draftDiagnostics,
+                draftProgress,
                 processingOptions: options,
                 embeddingDimensions: embeddings[0]?.length || null,
               }),

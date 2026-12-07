@@ -14,6 +14,7 @@ import {
   uploadKnowledgeFile,
   newUploadId,
 } from "../public/app-knowledge-upload.js";
+import { receiveFile } from "../knowledge-upload.mjs";
 import { knowledgeHttp } from "../knowledge-http.mjs";
 import { KnowledgeError } from "../knowledge.mjs";
 test("processing settings validate limits, preserve old defaults and split with real overlap", () => {
@@ -68,8 +69,23 @@ test("upload preflight rejects invalid files and creates valid browser request I
   assert.equal(validateUploadFile({ name: "资料.docx", size: 100 }), "");
   assert(validateUploadFile({ name: "资料.docx", size: 0 }));
   assert(validateUploadFile({ name: "x.exe", size: 10 }));
-  assert(validateUploadFile({ name: "x.txt", size: 10485761 }));
   assert(validateUploadFile({ name: "../x.txt", size: 10 }));
+});
+test("browser and streaming receiver enforce the 2 MiB XLSX and 5 MiB general limits", async () => {
+  for (const [name, limit] of [["x.XLSX", 2], ["x.txt", 5]]) {
+    const size = limit * 1024 * 1024;
+    const full = Buffer.alloc(size);
+    const request = (parts) => Object.assign(Readable.from(parts), {
+      headers: { "x-file-name": name },
+    });
+    assert.equal(validateUploadFile({ name, size }), "");
+    assert.match(validateUploadFile({ name, size: size + 1 }), new RegExp(`${limit}MB`));
+    assert.equal((await receiveFile(request([full]))).bytes.length, size);
+    await assert.rejects(
+      receiveFile(request([full, Buffer.from("x")])),
+      { status: 413, message: new RegExp(`${limit}MB`) },
+    );
+  }
 });
 test("XHR progress does not confirm persistence until the server response arrives; retries preserve ID", async () => {
   const original = globalThis.XMLHttpRequest,

@@ -6,7 +6,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 export async function parseFile(filename, bytes) {
   const ext = filename.split(".").pop().toLowerCase(),
     parts = [],
-    locations = [];
+    locations = [],
+    sheets = [];
   const add = (location, text) => {
     if (!text.trim()) return;
     parts.push("[" + location + "]\n" + text);
@@ -24,20 +25,32 @@ export async function parseFile(filename, bytes) {
       for (const sheet of workbook.worksheets) {
         if (sheet.rowCount > 10000 || sheet.columnCount > 1000)
           throw new HttpError(413, "spreadsheet_too_large");
+        const rows = [];
+        const verticalMerges = sheet.model.merges.flatMap((range) => {
+          const match = /^[A-Z]+(\d+):[A-Z]+(\d+)$/i.exec(range);
+          return match && Number(match[1]) < Number(match[2])
+            ? [{ start: Number(match[1]), end: Number(match[2]) }]
+            : [];
+        });
         sheet.eachRow((row) => {
           const cells = [];
           row.eachCell((cell) => {
-            if (cell.type === ExcelJS.ValueType.Formula) {
-              cells.push(
-                cell.address + ": " + (cell.result ?? "[公式无缓存结果]"),
-              );
-            } else cells.push(cell.address + ": " + cell.text);
+            const master = cell.master;
+            const value = master.type === ExcelJS.ValueType.Formula
+              ? master.result ?? "[公式无缓存结果]"
+              : master.text;
+            if (!String(value).trim()) return;
+            const address = master.address === cell.address
+              ? cell.address
+              : `${cell.address}（合并自 ${master.address}）`;
+            cells.push(`${address}: ${value}`);
           });
-          add(
-            "工作表 " + sheet.name + " · 第 " + row.number + " 行",
-            cells.join(" | "),
-          );
+          if (!cells.length) return;
+          const text = cells.join(" | ");
+          add(`工作表 ${sheet.name} · 第 ${row.number} 行`, text);
+          rows.push({ number: row.number, text });
         });
+        if (rows.length) sheets.push({ name: sheet.name, rows, verticalMerges });
       }
     } else if (ext === "pdf") {
       if (bytes.subarray(0, 5).toString() !== "%PDF-")
@@ -70,5 +83,5 @@ export async function parseFile(filename, bytes) {
     throw new HttpError(422, "file_parse_failed");
   }
   if (!parts.length) throw new HttpError(422, "empty_document");
-  return { content: parts.join("\n\n"), locations };
+  return { content: parts.join("\n\n"), locations, ...(ext === "xlsx" && { sheets }) };
 }

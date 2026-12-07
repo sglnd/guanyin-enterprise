@@ -43,6 +43,17 @@ const response = (content, reason = "stop", other = {}) => ({
     completion_tokens_details: { reasoning_tokens: 2000 },
   },
 });
+test("XLSX Wiki accepts a draft without model-generated citations", async () => {
+  await withResponses(
+    [response(JSON.stringify({ content: "检查结果：正常" }))],
+    async (models, calls) => {
+      const draft = await models.draft(cfg, "A1: 正常", { spreadsheet: true });
+      assert.equal(draft.content, "检查结果：正常");
+      assert.match(calls[0].messages[0].content, /保留表首字段与合并组/);
+      assert.doesNotMatch(calls[0].messages[0].content, /quoteIds|quotes（/);
+    },
+  );
+});
 test("Wiki handles whitespace and JSON fences without retrying or reading reasoning text", async () => {
   await withResponses(
     [response(" \n```json\n" + valid + "\n```  ")],
