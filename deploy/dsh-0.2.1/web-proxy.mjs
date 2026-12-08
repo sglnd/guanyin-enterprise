@@ -115,6 +115,8 @@ async function handleGuanyinMcp(req, res, endpoint) {
 const GUANYIN_SESSION_METHODS = new Set([
   'session/cancel',
   'session/create',
+  'session/rename',
+  'workspace/initializeDefault',
   'session/modelCatalog',
   'session/prompt',
   'session/selectModel',
@@ -144,7 +146,7 @@ async function handleGuanyinSessionRpc(req, res, method) {
     const args = await readJson(req)
     const actor = args.guanyinActor
     delete args.guanyinActor
-    if (method === 'session/prompt') await recordActor(args.request || args, { source: 'api', userId: actor?.userId || null })
+    if (method === 'session/prompt') await recordActor(args.request || args, { source: actor?.source === 'web' ? 'web' : 'api', userId: actor?.userId || null })
     const rpcId = randomUUID()
     const body = JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } })
     const response = await upstreamRequest(`/api/${method}`, {
@@ -241,7 +243,7 @@ const server = http.createServer(async (req, res) => {
   }
   const internalMcp = path.match(/^\/__guanyin\/mcp-manager\/([A-Za-z0-9_$.-]+)$/)
   if (internalMcp) return handleGuanyinMcp(req, res, internalMcp[1])
-  const internalSessionRpc = path.match(/^\/__guanyin\/dsh-rpc\/(session\/[A-Za-z0-9_$.-]+|skills\/[A-Za-z0-9_$.-]+)$/)
+  const internalSessionRpc = path.match(/^\/__guanyin\/dsh-rpc\/(session\/[A-Za-z0-9_$.-]+|workspace\/initializeDefault|skills\/[A-Za-z0-9_$.-]+)$/)
   if (internalSessionRpc) return handleGuanyinSessionRpc(req, res, internalSessionRpc[1])
   // Native DSH auth cookies also collide between spaces/tabs on one host.
   // Only a valid, space-signed platform identity may exchange native auth;

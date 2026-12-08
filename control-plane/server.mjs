@@ -1,3 +1,6 @@
+import { appRunTokenHash } from './light-app-store.mjs'
+import { lightAppsHttp, lightAppSpaceTool, lightAppTools } from './light-apps.mjs'
+import { callLightAppMcp, lightAppSkillCatalog } from './light-app-capabilities.mjs'
 import { knowledgeHttp, knowledgeTools, knowledgeTool } from './knowledge-http.mjs'
 import { knowledgeModels } from './knowledge-models.mjs'
 import { strongPassword, passwordRule, requiresPasswordChange } from './public/app-password-policy.js'
@@ -420,10 +423,17 @@ async function apiBuilderMcp(req, res, knowledge = false) {
       serverInfo: { name: knowledge?'guanyin-knowledge':'guanyin-api-builder', version: '0.1.0' },
     } }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} }
-    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: knowledge?knowledgeTools:apiBuilderTools } }
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: knowledge ? knowledgeTools : [...apiBuilderTools, ...lightAppTools] } }
     if (method === 'tools/call') {
       try {
-        const value = knowledge ? await knowledgeTool(store.knowledge,instance.id,params.name,params.arguments||{}) : await executeApiBuilderTool(params.name, params.arguments || {}, { store, instance, audit })
+        let value
+        if (knowledge) value = await knowledgeTool(store.knowledge, instance.id, params.name, params.arguments || {})
+        else if (lightAppTools.some(tool => tool.name === params.name)) {
+          value = await lightAppSpaceTool(store.lightApps, instance, params.name, params.arguments || {}, {
+            platform: store, catalog: lightAppCatalog,
+            probe: (target, source) => lightAppMcp(target, source, { checkOnly: true }),
+          })
+        } else value = await executeApiBuilderTool(params.name, params.arguments || {}, { store, instance, audit })
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value } }
       } catch (error) {
         const message = error.code === '23505' ? '接口标识已存在，请换一个 slug' : error.message
@@ -653,7 +663,7 @@ async function ensureApiInstanceReady(run) {
 
 async function streamRunEvents(req, res, run) {
   let closed = false
-  req.on('close', () => { closed = true })
+  res.on('close', () => { closed = true })
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive', 'x-accel-buffering': 'no',
@@ -662,13 +672,16 @@ async function streamRunEvents(req, res, run) {
   let cursor = Math.max(Number(req.headers['last-event-id'] || 0) || 0, 0)
   let heartbeatAt = Date.now()
   while (!closed) {
+    // Read status first. A terminal state guarantees the event has been committed.
+    const current = await store.apiRunById(run.id, run.credentialId)
+    if (!current || closed) break
     const events = await store.listApiRunEvents(run.id, cursor)
+    if (closed) break
     for (const event of events) {
       cursor = Number(event.sequence)
       res.write(`id: ${cursor}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event.data)}\n\n`)
     }
-    const current = await store.apiRunById(run.id, run.credentialId)
-    if (!current || (isTerminalApiRun(current.status) && events.length === 0)) break
+    if (isTerminalApiRun(current.status) && events.length === 0) break
     if (Date.now() - heartbeatAt >= 15_000) { res.write(': heartbeat\n\n'); heartbeatAt = Date.now() }
     await delay(750)
   }
@@ -692,9 +705,9 @@ async function openApi(req, res, path) {
     const result = await store.createApiRun({ id: randomUUID(), apiReleaseId: invocation.apiReleaseId, credentialId: invocation.credentialId,
       instanceId: invocation.instanceId, requestId, conversationKey, input, maxQueueSize })
     if (result.unavailable) return sendJson(res, 409, { error: { code: 'SPACE_UNAVAILABLE', message: '空间不存在或正在删除' } })
+    if (result.capacityFull) return sendJson(res, 429, { error: { code: 'TASK_CAPACITY_FULL', message: '后台任务已达 20 个，请稍后重试' } }, { 'retry-after': '5' })
     if (result.queueFull) return sendJson(res, 429, { error: { code: 'QUEUE_FULL', message: '接口队列已满，请稍后重试' } }, { 'retry-after': '5' })
     if (!result.run) return sendJson(res, 409, { error: { code: 'REQUEST_ID_CONFLICT', message: 'requestId 已被其他凭证使用' } })
-    if (result.created) await store.appendApiRunEvent(result.run.id, 'run.queued', { runId: result.run.id })
     return sendJson(res, result.created ? 202 : 200, { run: publicRun(result.run), events: `/openapi/v1/runs/${result.run.id}/events` })
   }
   const credential = await store.apiCredentialBySecret(secret)
@@ -715,16 +728,143 @@ async function openApi(req, res, path) {
     if (!current) return sendJson(res, 404, { error: { code: 'RUN_NOT_FOUND', message: '运行记录不存在' } })
     if (isTerminalApiRun(current.status)) return sendJson(res, 200, { run: publicRun(current) })
     const cancelled = await store.cancelApiRun(current.id, credential.id)
-    await store.appendApiRunEvent(current.id, 'run.cancelled', {})
-    if (current.dshSessionId) {
-      const context = await store.apiRunExecutionContext(current.id)
+    if (!cancelled) return sendJson(res, 200, { run: publicRun(await store.apiRunById(current.id, credential.id)) })
+    if (cancelled.dshSessionId) {
+      const context = await store.apiRunExecutionContext(cancelled.id)
       const adapter = await adapterForRun(context)
-      await adapter.cancel(current.dshSessionId).catch(() => {})
+      await adapter.cancel(cancelled.dshSessionId).catch(() => {})
     }
     return sendJson(res, 200, { run: publicRun(cancelled) })
   }
   return sendJson(res, 404, { error: { code: 'NOT_FOUND', message: '接口不存在' } })
 }
+
+async function modelWithCredential(id) {
+  const provider = await store.modelProviderById(id)
+  if (!provider?.enabled) return null
+  if (provider.config.authMode === 'none') return provider
+  const secret = await k8sRequest('GET', `/api/v1/namespaces/${NAMESPACE}/secrets/guanyin-model-${provider.id}`)
+  return { ...provider, apiKey: Buffer.from(secret.data?.apiKey || '', 'base64').toString('utf8') }
+}
+
+const lightModels = knowledgeModels(modelWithCredential)
+const developmentRequests = new Set()
+
+async function startLightAppDevelopment({ req, user, app, requirement }) {
+  const instance = await selectedInstance(req)
+  if (!instance || instance.id !== app.instance_id) {
+    throw Object.assign(new Error('请先进入应用所属空间'), { status: 403 })
+  }
+  const previous = await store.lightApps.development(app.id, user.id)
+  if (previous?.seeded) return previous.sessionId
+  if (!previous && !requirement) return null
+  if (developmentRequests.size >= 3) {
+    throw Object.assign(new Error('开发会话正在准备，请稍后再试'), { status: 429 })
+  }
+  const key = `${app.id}:${user.id}`
+  if (developmentRequests.has(key)) throw Object.assign(new Error('开发会话正在准备，请稍后再试'), { status: 409 })
+  developmentRequests.add(key)
+  try {
+    const adapter = await adapterForRun({ instanceId: instance.id, instanceSlug: instance.slug })
+    markInstanceActive(instance.id)
+    return await store.lightApps.develop(app.id, user.id, requirement, async (draft, markCreated) => {
+      const { sessionId, requestId } = draft
+      if (!draft.created) {
+        const result = await adapter.initializeDefaultWorkspace()
+        const workspaceId = result?.workspace?.workspaceId
+        const created = await adapter.createSession({ workspaceId, sessionId })
+        if (created.sessionId !== sessionId) throw new Error('空间没有接受指定会话标识')
+        await markCreated()
+      }
+      await adapter.renameSession(sessionId, `应用开发 · ${app.name}`)
+      const text = [
+        `应用名称：${app.name}`,
+        `应用 ID：${app.id}`,
+        '开发需求：',
+        draft.requirement,
+        '',
+        '已发布接口的耗时操作优先使用 guanyin.start(操作名, 参数) 提交任务，再用 guanyin.status(runId) 查询状态，展示排队、运行和最终结果。页面重新打开时，用 guanyin.latest(操作名) 找回最近任务后继续查询。提交被拒绝时显示提示，由用户决定是否重试。',
+        '请先调用 light_app_get_draft 获取最新草稿、revision 和 workspacePath。在该项目目录维护 index.html、style.css 和 app.js，保留仍适用的已有功能。从 capabilities 选择所属空间的能力，用 guanyin.call(操作名, 参数) 调用。完成后调用 light_app_save_draft 同步 files、revision 和完整 operations 映射。没有改变能力时可以省略 operations。',
+      ].join('\n')
+      await store.createAuditLog({
+        id: requestId, idempotent: true, actorUserId: user.id, targetUserId: user.id,
+        targetInstanceId: instance.id, action: 'user_chat_input',
+        details: {
+          sessionId, requestId, texts: [text], runtimeVersion: instance.version,
+          spaceName: instance.name, userName: user.displayName || user.username,
+          tenantId: instance.tenantId, impersonated: instance.impersonated, ip: clientIp(req),
+        },
+      })
+      const response = await adapter.prompt({ sessionId, requestId, content: [{ type: 'text', text }], actor: { userId: user.id, source: 'web' } })
+      if (!response?.accepted) throw new Error('空间没有接受开发需求')
+    })
+  } catch (error) {
+    if (error.status) throw error
+    console.error('light app development session unavailable', { space: instance.id, code: error.code || error.name })
+    throw Object.assign(new Error('空间未能准备开发会话，请确认空间运行正常后重试'), { status: 502 })
+  } finally { developmentRequests.delete(key) }
+}
+
+async function lightAppCatalog(instanceId) {
+  const [space, bindings, config, providers, apiReleases] = await Promise.all([
+    store.instanceById(instanceId), store.listSpaceMcpBindings(instanceId),
+    store.spaceModelConfig(instanceId), store.listModelProviders(), store.appApiReleases(instanceId),
+  ])
+  return space ? [{
+    id: space.id, name: space.name, apiReleases, skillsCatalog: space.version.startsWith('0.2.1'),
+    mcp: bindings.filter(binding => binding.enabled && binding.allowedTools?.length)
+      .map(({ id, name, allowedTools }) => ({ id, name, tools: allowedTools })),
+    models: providers.filter(p => p.enabled && p.config.api === 'openai-completions' && config.providerIds.includes(p.id))
+      .map(p => ({ id: p.id, name: p.name, models: p.config.models.map(({ id, name }) => ({ id, name })) })),
+  }] : []
+}
+
+async function lightAppMcp(target, source, options) {
+  const token = await spaceMcpToken(source)
+  return callLightAppMcp({
+    url: new URL(`/mcp/${target.serverId}`, MCP_GATEWAY_URL), token, toolName: target.tool, ...options,
+  })
+}
+
+async function invokePublishedAppApi(target, source, input, context) {
+  const fail = (status, message) => { throw Object.assign(new Error(message), { status }) }
+  const release = await store.appApiInvocation(source.id, target.releaseId)
+  if (!release) fail(403, '所属空间的接口版本已下线或不可用')
+  if (context.publicLink && release.contract?.executor !== 'workspace-skills') fail(403, '免登录应用只允许调用平台的只读接口')
+  if (!validateApiInput(release.contract, input).valid) fail(400, '输入不符合发布接口的 Schema')
+  const credentialId = await store.appApiCredential({
+    appId: context.appId, appName: context.appName, instanceId: source.id, releaseId: release.id, ownerId: release.ownerId,
+  })
+  if (!credentialId) fail(403, '应用的接口调用凭据已撤销')
+  const token = randomBytes(32).toString('base64url')
+  const result = await store.createApiRun({
+    id: randomUUID(), apiReleaseId: release.id, credentialId, instanceId: source.id,
+    requestId: randomUUID(), input, appCall: { id: context.callId, lookupHash: appRunTokenHash(token) },
+    conversationKey: release.contract.executor === 'workspace-skills' ? 'workspace-skill-catalog' : null,
+    maxQueueSize: Math.max(Number(release.contract.maxQueueSize || 100), 1),
+  })
+  if (result.capacityFull) fail(429, '后台任务已达 20 个，请稍后重试')
+  if (result.queueFull) fail(429, '接口队列已满，请稍后重试')
+  if (!result.run) fail(409, '接口暂不可用')
+  return { runId: result.run.id, status: result.run.status, token }
+}
+
+const handleLightApp = lightAppsHttp({
+  apps: store.lightApps, platform: store, sendJson, bodyJson, startDevelopment: startLightAppDevelopment,
+  targets: async (instanceId, tenantId) => {
+    const [capabilities, users] = await Promise.all([lightAppCatalog(instanceId), store.lightAppUsers(tenantId)])
+    return { capabilities, users }
+  },
+  invoke: async (target, source, input, context) => {
+    if (target.kind === 'mcp') return lightAppMcp(target, source, { input })
+    if (target.kind === 'api') return invokePublishedAppApi(target, source, input, context)
+    if (target.kind !== 'skills') return lightModels.lightApp(target, input)
+    const sessionId = await store.lightApps.skillCatalogSession(context.appId)
+    if (!sessionId) throw Object.assign(new Error('请先创建这个应用的空间开发会话'), { status: 400 })
+    const adapter = await adapterForRun({ instanceId: source.id, instanceSlug: source.slug })
+    return lightAppSkillCatalog(await adapter.listSkills(sessionId), context)
+  },
+})
 
 async function api(req, res, path) {
   if (path === '/api/license/status' && req.method === 'GET') return sendJson(res, 200, { license: publicLicenseStatus(await licenseStatus()) })
@@ -749,6 +889,14 @@ async function api(req, res, path) {
     return sendJson(res, 200, { user: publicUser(user) }, { 'set-cookie': `${ENTERPRISE_SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL / 1000}` })
   }
   const user = await currentUser(req)
+  if (path === '/api/light-apps' || path.startsWith('/api/light-apps/')) {
+    if (user && requiresPasswordChange(user)) {
+      const visitorRoute = /^\/api\/light-apps\/[0-9a-f-]{36}\/(?:content|invoke|run-status)$/i.test(path)
+      if (visitorRoute) return handleLightApp(req, res, path, undefined)
+      return sendJson(res, 403, { error: '请先修改密码' })
+    }
+    return handleLightApp(req, res, path, user)
+  }
   if (!user) return sendJson(res, 401, { error: '请先登录' })
   if (path === '/api/logout' && req.method === 'POST') {
     await audit({ actorUserId: user.id, action: 'user_logout', targetUserId: user.id, details: { ip: clientIp(req) } })
@@ -1353,13 +1501,13 @@ async function api(req, res, path) {
   return sendJson(res, 404, { error: '接口不存在' })
 }
 
-async function staticFile(req, res, path) {
+async function staticFile(req, res, path, headers = {}) {
   const file = path === '/console' || path === '/console/' ? 'index.html' : path.slice(1)
   if (file.includes('..')) return sendJson(res, 404, { error: 'not found' })
   try {
     const content = await readFile(join(PUBLIC_DIR, file))
     const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' }
-    res.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' })
+    res.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers })
     res.end(content)
   } catch { sendJson(res, 404, { error: 'not found' }) }
 }
@@ -1416,6 +1564,25 @@ async function proxyHttp(req, res, instance, user) {
 const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, 'http://localhost').pathname
+    const workbench = path.match(/^\/workspace-apps\/([0-9a-f-]{36})\/$/i)
+    if (workbench && req.method === 'GET') {
+      const user = await currentUser(req)
+      if (!user) return redirect(res, '/login?returnTo=' + encodeURIComponent(req.url))
+      if (requiresPasswordChange(user)) return redirect(res, '/console?returnTo=' + encodeURIComponent(req.url))
+      const instance = user.role === 'platform_admin'
+        ? await store.instanceById(workbench[1]) : await store.instanceOwnedByUser(workbench[1], user.id)
+      if (!instance) return sendJson(res, 404, { error: '空间不存在或未授权' })
+      const app = new URL(req.url, 'http://localhost').searchParams.get('app')
+      return redirect(res, app && /^[0-9a-f-]{36}$/i.test(app)
+        ? '/console?app=' + encodeURIComponent(app) : '/console?appSpace=' + encodeURIComponent(instance.id))
+    }
+    if (/^\/light-app\/[0-9a-f-]{36}\/(?:preview\/)?$/i.test(path) && req.method === 'GET') {
+      return await staticFile(req, res, '/app-light-view.html', {
+        'content-security-policy': "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        'referrer-policy': 'no-referrer',
+      })
+    }
+    if (path === '/app-light-view.html' || path === '/app-light-workspace.html') return sendJson(res, 404, { error: 'Not found' })
     if (path.startsWith('/__guanyin/models')) return sendJson(res,404,{error:'Not found'})
     if (path === '/healthz') return sendJson(res, 200, { ok: true })
     if (path === '/readyz') { await store.health(); return sendJson(res, 200, { ok: true }) }
@@ -1441,7 +1608,7 @@ const server = http.createServer(async (req, res) => {
     // DSH owns /api as its RPC carrier.  The control plane owns only its
     // explicit sub-routes; everything else is allowed through to the selected
     // image so image-baked settings/plugins/skills/MCP remain functional.
-    const controlApi = path.startsWith('/api/knowledge') || path === '/api/change-password' || path === '/api/login' || path === '/api/logout' || path === '/api/me' || path === '/api/instances'
+    const controlApi = path === '/api/light-apps' || path.startsWith('/api/light-apps/') || path.startsWith('/api/knowledge') || path === '/api/change-password' || path === '/api/login' || path === '/api/logout' || path === '/api/me' || path === '/api/instances'
       || /^\/api\/instances\/[^/]+\/(launch|start|stop)$/.test(path)
       || /^\/api\/instances\/[^/]+\/mcp-bindings(?:\/[^/]+)?$/.test(path)
       || /^\/api\/instances\/[^/]+\/api-credentials(?:\/[^/]+(?:\/grants)?)?$/.test(path)
@@ -1489,12 +1656,7 @@ server.on('upgrade', async (req, socket, head) => {
 
 await store.initialize({ adminUsername: process.env.BOOTSTRAP_ADMIN_USER || 'admin', adminPasswordHash: hashPassword(process.env.BOOTSTRAP_ADMIN_PASSWORD || 'Guanyin@2026') })
 if(KNOWLEDGE_ENABLED){
- store.knowledge.models=knowledgeModels(async id=>{
-  const p=await store.modelProviderById(id);if(!p?.enabled)return null
-  if(p.config.authMode==='none')return {...p,apiKey:undefined}
-  const secret=await k8sRequest('GET',`/api/v1/namespaces/${NAMESPACE}/secrets/guanyin-model-${p.id}`)
-  return {...p,apiKey:Buffer.from(secret.data?.apiKey||'','base64').toString('utf8')}
- })
+ store.knowledge.models=lightModels
  if(process.env.KNOWLEDGE_WORKER_MODE!=='external'){const knowledgeTimer=setInterval(()=>{void store.knowledge.tick().catch(()=>console.error('knowledge worker unavailable'))},3000);knowledgeTimer.unref()}
 }
 const apiRunWorker = new ApiRunWorker({ store, adapterFor: adapterForRun, ensureInstanceReady: ensureApiInstanceReady })

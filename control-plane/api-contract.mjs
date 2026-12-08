@@ -3,7 +3,10 @@ import Ajv from 'ajv'
 const ajv = new Ajv({ allErrors: true, strict: false })
 
 export function normalizeApiManifest(input) {
+  const executor = input.executor || 'agent'
+  if (!['agent', 'workspace-skills'].includes(executor)) throw new Error('接口执行方式无效')
   const manifest = {
+    ...(executor !== 'agent' && { executor }),
     instruction: String(input.instruction || '').trim(),
     inputSchema: jsonObject(input.inputSchema, 'inputSchema'),
     outputSchema: jsonObject(input.outputSchema, 'outputSchema'),

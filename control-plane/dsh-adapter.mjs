@@ -4,6 +4,8 @@ import WebSocket from 'ws'
 const RPC_METHODS = new Set([
   'session/cancel',
   'session/create',
+  'session/rename',
+  'workspace/initializeDefault',
   'session/modelCatalog',
   'session/prompt',
   'session/selectModel',
@@ -47,15 +49,27 @@ export class DshAdapter {
     return parseRpc(method, data)
   }
 
-  createSession({ cwd = '/workspace', workspaceId, sessionId, agentPreset } = {}, options) {
+  createSession({ cwd, workspaceId, sessionId, agentPreset } = {}, options) {
     return this.rpc('session/create', { request: {
-      ...(cwd ? { cwd } : {}), ...(workspaceId ? { workspaceId } : {}),
+      ...(!workspaceId ? { cwd: cwd || '/workspace' } : {}), ...(workspaceId ? { workspaceId } : {}),
       ...(sessionId ? { sessionId } : {}), ...(agentPreset ? { agentPreset } : {}),
     } }, options)
   }
 
-  prompt({ sessionId, content, mode = 'queue', requestId = randomUUID(), clientTimeZone = 'Asia/Shanghai' }, options) {
-    return this.rpc('session/prompt', { request: { requestId, sessionId, mode, content, clientTimeZone } }, options)
+  initializeDefaultWorkspace(options) {
+    return this.rpc('workspace/initializeDefault', {}, options)
+  }
+
+  renameSession(sessionId, title, options) {
+    return this.rpc('session/rename', { request: { sessionId, title } }, options)
+  }
+
+  prompt({ sessionId, content, mode = 'queue', requestId = randomUUID(), clientTimeZone = 'Asia/Shanghai', actor }, options) {
+    return this.rpc('session/prompt', { request: { requestId, sessionId, mode, content, clientTimeZone }, ...(actor && { guanyinActor: actor }) }, options)
+  }
+
+  listSkills(sessionId, options) {
+    return this.rpc('skills/list', { request: { sessionId } }, options)
   }
 
   cancel(sessionId, options) {

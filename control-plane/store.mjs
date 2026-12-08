@@ -1,7 +1,8 @@
+import { LightAppStore } from './light-app-store.mjs'
 import { Knowledge } from './knowledge.mjs'
 import { queryAuditLogs, pruneAuditLogs, shouldRecordAudit } from './audit-log.mjs'
 import { initializeUsage, ingestUsage, queryUsage, pruneUsage } from './usage.mjs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { spaceListOptions, userListOptions } from './space-admin.mjs'
 
@@ -9,6 +10,7 @@ const { Pool } = pg
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: Number(process.env.DB_POOL_SIZE || 10) })
 
 export const knowledge = new Knowledge(pool)
+export const lightApps = new LightAppStore(pool)
 
 const userColumns = `u.id, u.username, u.display_name AS "displayName", u.role, u.mcp_admin AS "mcpAdmin", u.api_admin AS "apiAdmin", u.knowledge_admin AS "knowledgeAdmin",
   u.tenant_id AS "tenantId", u.password_hash AS "passwordHash", u.must_change_password AS "mustChangePassword", u.enabled,
@@ -245,6 +247,7 @@ export async function initialize({ adminUsername, adminPasswordHash }) {
     await client.query('DELETE FROM sessions WHERE expires_at < now()')
     await client.query('COMMIT')
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+  await lightApps.init()
   await initializeUsage(pool)
   if(process.env.KNOWLEDGE_ENABLED==='true') await knowledge.init()
 }
@@ -296,10 +299,10 @@ export async function instanceById(id, includeDeleting = false) {
   return result.rows[0]
 }
 
-export async function createAuditLog({ id, actorUserId, action, targetInstanceId, targetUserId, details = {} }) {
+export async function createAuditLog({ id, actorUserId, action, targetInstanceId, targetUserId, details = {}, idempotent = false }) {
   if (!shouldRecordAudit(action)) return
   await pool.query(`INSERT INTO audit_logs(id,actor_user_id,action,target_instance_id,target_user_id,details)
-    VALUES($1,$2,$3,$4,$5,$6)`, [id, actorUserId, action, targetInstanceId || null, targetUserId || null, details])
+    VALUES($1,$2,$3,$4,$5,$6) ${idempotent ? 'ON CONFLICT (id) DO NOTHING' : ''}`, [id, actorUserId, action, targetInstanceId || null, targetUserId || null, details])
 }
 
 export const listAuditLogs = options => queryAuditLogs(pool, options)
@@ -513,15 +516,62 @@ export async function resolveApiInvocation(slug, secret) {
   return result.rows[0]
 }
 
+export async function appApiReleases(instanceId) {
+  return (await pool.query(`
+    SELECT r.id,r.version,d.name,d.slug
+    FROM api_definitions d
+    JOIN LATERAL (SELECT id,version,retired_at FROM api_releases
+      WHERE api_definition_id=d.id ORDER BY version DESC LIMIT 1) r ON r.retired_at IS NULL
+    WHERE d.instance_id=$1 ORDER BY d.name LIMIT 100`, [instanceId])).rows
+}
+
+export async function appApiInvocation(instanceId, releaseId) {
+  return (await pool.query(`
+    SELECT r.id,r.version,r.contract,d.id AS "definitionId",d.name,d.slug,d.owner_user_id AS "ownerId"
+    FROM api_releases r JOIN api_definitions d ON d.id=r.api_definition_id
+    JOIN instances i ON i.id=d.instance_id
+    WHERE r.id=$1 AND d.instance_id=$2 AND r.retired_at IS NULL
+      AND i.deleted_at IS NULL AND i.status<>'deleting'`, [releaseId,instanceId])).rows[0]
+}
+
+export async function appApiCredential({ appId, appName, instanceId, releaseId, ownerId }) {
+  const hex = createHash('sha256').update(`guanyin-app-api:${appId}:${releaseId}`).digest('hex').slice(0,32)
+  const id = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+  // The credential is used only by the internal app path. No usable key is issued.
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const existing = await client.query(`
+      INSERT INTO api_credentials(id,instance_id,name,key_prefix,secret_hash,max_concurrency,enabled,created_by)
+      VALUES ($1,$2,$3,$4,$5,1,true,$6) ON CONFLICT(id) DO NOTHING RETURNING id`,
+      [id,instanceId,`应用：${appName}`,`app-${hex}`,apiKeyHash(randomUUID()),ownerId])
+    if (existing.rowCount) await client.query(`
+      INSERT INTO api_credential_grants(credential_id,api_release_id,created_by)
+      VALUES($1,$2,$3)`, [id,releaseId,ownerId])
+    const credential = await client.query(`
+      UPDATE api_credentials c SET last_used_at=now() FROM api_credential_grants g
+      WHERE c.id=$1 AND c.instance_id=$2 AND c.enabled AND (c.expires_at IS NULL OR c.expires_at>now())
+        AND g.credential_id=c.id AND g.api_release_id=$3 RETURNING c.id`, [id,instanceId,releaseId])
+    await client.query('COMMIT')
+    return credential.rows[0]?.id
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}
+
 export async function apiCredentialBySecret(secret) {
   return (await pool.query(`SELECT id,instance_id AS "instanceId" FROM api_credentials
     WHERE secret_hash=$1 AND enabled=true AND (expires_at IS NULL OR expires_at>now())`, [apiKeyHash(secret)])).rows[0]
 }
 
+export const API_RUN_CAPACITY = 20
+
 export async function createApiRun(value) {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [4281,1])
     const available = await client.query("SELECT id FROM instances WHERE id=$1 AND deleted_at IS NULL AND status<>'deleting' FOR UPDATE", [value.instanceId])
     if (!available.rowCount) { await client.query('COMMIT'); return { unavailable: true } }
     const existing = await client.query(`SELECT ${apiRunColumns} FROM api_runs r WHERE r.request_id=$1`, [value.requestId])
@@ -529,12 +579,23 @@ export async function createApiRun(value) {
       await client.query('COMMIT')
       return { run: existing.rows[0].credentialId === value.credentialId ? existing.rows[0] : undefined, created: false }
     }
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [value.apiReleaseId])
+    const active = (await client.query(`
+      SELECT count(*)::int AS count FROM api_runs WHERE status IN ('queued','starting','running')`)).rows[0].count
+    if (active >= API_RUN_CAPACITY) { await client.query('COMMIT'); return { capacityFull: true } }
     const queued = Number((await client.query(`SELECT count(*)::int AS count FROM api_runs WHERE api_release_id=$1 AND status='queued'`, [value.apiReleaseId])).rows[0].count)
     if (queued >= value.maxQueueSize) { await client.query('COMMIT'); return { queueFull: true } }
     const result = await client.query(`INSERT INTO api_runs(id,api_release_id,credential_id,instance_id,request_id,conversation_key,status,input)
       VALUES($1,$2,$3,$4,$5,$6,'queued',$7) RETURNING ${apiRunReturning}`,
       [value.id,value.apiReleaseId,value.credentialId,value.instanceId,value.requestId,value.conversationKey || null,value.input])
+    if (value.appCall) {
+      const linked = await client.query(`
+        UPDATE light_app_calls SET api_run_id=$2,lookup_hash=$3
+        WHERE id=$1 AND status='running' AND api_run_id IS NULL`,
+      [value.appCall.id, value.id, value.appCall.lookupHash])
+      if (linked.rowCount !== 1) throw new Error('Unable to link application call to API run')
+    }
+    await client.query(`INSERT INTO api_run_events(run_id,sequence,event_type,data) VALUES($1,1,'run.queued',$2)`,
+      [value.id, { runId: value.id }])
     await client.query('COMMIT')
     return { run: result.rows[0], created: true }
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
@@ -550,6 +611,7 @@ export async function claimApiRun() {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [4281,2])
     const candidate = await client.query(`SELECT r.id FROM api_runs r
       JOIN api_credentials c ON c.id=r.credential_id
       JOIN api_releases rel ON rel.id=r.api_release_id
@@ -570,15 +632,37 @@ export async function claimApiRun() {
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
 }
 
+async function withApiRunTransaction(action) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const result = await action(client)
+    await client.query('COMMIT')
+    return result
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}
+
 export async function expireQueuedApiRuns() {
-  const expired = await pool.query(`UPDATE api_runs r SET status='timed_out',completed_at=now(),
-    error_code='QUEUE_TIMEOUT',error_message='排队等待超时'
-    FROM api_releases rel WHERE rel.id=r.api_release_id AND r.status='queued'
-      AND rel.contract->>'queueTimeoutSeconds' IS NOT NULL
-      AND r.queued_at <= now() - make_interval(secs => (rel.contract->>'queueTimeoutSeconds')::int)
-    RETURNING r.id`)
-  for (const row of expired.rows) await appendApiRunEvent(row.id, 'run.failed', { code: 'QUEUE_TIMEOUT', message: '排队等待超时' })
-  return expired.rowCount
+  return withApiRunTransaction(async client => {
+    const expired = await client.query(`UPDATE api_runs r SET status='timed_out',completed_at=now(),
+      error_code='QUEUE_TIMEOUT',error_message='排队等待超时'
+      FROM api_releases rel WHERE rel.id=r.api_release_id AND r.status='queued'
+        AND rel.contract->>'queueTimeoutSeconds' IS NOT NULL
+        AND r.queued_at <= now() - make_interval(secs => (rel.contract->>'queueTimeoutSeconds')::int)
+      RETURNING r.id,r.error_code,r.error_message`)
+    const abandoned = await client.query(`UPDATE api_runs r SET status='timed_out',completed_at=now(),
+      error_code='EXECUTION_TIMEOUT',error_message='接口执行超时'
+      FROM api_releases rel WHERE rel.id=r.api_release_id AND r.status IN ('starting','running')
+        AND r.started_at <= now() - make_interval(secs => COALESCE((rel.contract->>'executionTimeoutSeconds')::int,300)+60)
+      RETURNING r.id,r.error_code,r.error_message`)
+    for (const row of [...expired.rows, ...abandoned.rows]) {
+      await insertApiRunEvent(client, row.id, 'run.failed', { code: row.error_code, message: row.error_message })
+    }
+    return expired.rowCount + abandoned.rowCount
+  })
 }
 
 export async function apiRunExecutionContext(id) {
@@ -593,20 +677,42 @@ export async function setApiRunSession(id, sessionId) {
 }
 
 export async function finishApiRun(id, { status, output, errorCode, errorMessage }) {
-  await pool.query(`UPDATE api_runs SET status=$2,output=$3,error_code=$4,error_message=$5,completed_at=now()
-    WHERE id=$1 AND status IN ('starting','running')`, [id,status,output || null,errorCode || null,errorMessage || null])
+  return withApiRunTransaction(async client => {
+    const result = await client.query(`UPDATE api_runs SET status=$2,output=$3,error_code=$4,error_message=$5,completed_at=now()
+      WHERE id=$1 AND status IN ('starting','running') RETURNING ${apiRunReturning}`,
+    [id, status, output == null ? null : JSON.stringify(output), errorCode ?? null, errorMessage ?? null])
+    const run = result.rows[0]
+    if (!run) return
+    if (status === 'succeeded') await insertApiRunEvent(client, id, 'run.completed', { output: run.output })
+    else await insertApiRunEvent(client, id, 'run.failed', { code: run.errorCode, message: run.errorMessage })
+    return run
+  })
 }
 
 export async function cancelApiRun(id, credentialId) {
-  return (await pool.query(`UPDATE api_runs SET status='cancelled',completed_at=now(),error_code='CANCELLED',error_message='调用方已取消'
-    WHERE id=$1 AND credential_id=$2 AND status IN ('queued','starting','running') RETURNING ${apiRunReturning}`, [id,credentialId])).rows[0]
+  return withApiRunTransaction(async client => {
+    const result = await client.query(`UPDATE api_runs SET status='cancelled',completed_at=now(),error_code='CANCELLED',error_message='调用方已取消'
+      WHERE id=$1 AND credential_id=$2 AND status IN ('queued','starting','running') RETURNING ${apiRunReturning}`, [id, credentialId])
+    const run = result.rows[0]
+    if (run) await insertApiRunEvent(client, id, 'run.cancelled', {})
+    return run
+  })
+}
+
+// The caller holds the run row lock. Allocate the sequence in a fresh statement so
+// events committed by a previous lock holder are visible.
+async function insertApiRunEvent(client, runId, eventType, data) {
+  return (await client.query(`INSERT INTO api_run_events(run_id,sequence,event_type,data)
+    SELECT $1::uuid,COALESCE(max(sequence)+1,1),$2,$3 FROM api_run_events WHERE run_id=$1::uuid
+    RETURNING sequence,event_type AS "eventType",data,created_at AS "createdAt"`, [runId,eventType,data])).rows[0]
 }
 
 export async function appendApiRunEvent(runId, eventType, data = {}) {
-  return (await pool.query(`WITH locked AS (SELECT pg_advisory_xact_lock(hashtext($1::text)))
-    INSERT INTO api_run_events(run_id,sequence,event_type,data)
-    SELECT $1::uuid,COALESCE((SELECT max(sequence)+1 FROM api_run_events WHERE run_id=$1::uuid),1),$2,$3 FROM locked
-    RETURNING sequence,event_type AS "eventType",data,created_at AS "createdAt"`, [runId,eventType,data])).rows[0]
+  return withApiRunTransaction(async client => {
+    const run = await client.query(`SELECT id FROM api_runs WHERE id=$1
+      AND status IN ('queued','starting','running') FOR NO KEY UPDATE`, [runId])
+    if (run.rowCount) return insertApiRunEvent(client, runId, eventType, data)
+  })
 }
 
 export async function listApiRunEvents(runId, afterSequence = 0, limit = 200) {
@@ -1016,4 +1122,11 @@ export async function completePasswordChange(id, previousHash, passwordHash) {
     await client.query('COMMIT')
     return true
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+}
+
+export async function lightAppUsers(tenantId) {
+  return (await pool.query(`
+    SELECT id,username,display_name AS "displayName" FROM users
+    WHERE tenant_id=$1 AND enabled=true AND deleted_at IS NULL
+    ORDER BY display_name,username LIMIT 500`, [tenantId])).rows
 }

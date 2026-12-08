@@ -226,9 +226,29 @@ window.__ModuleLoader__.load({
             server.tools.length > 0 && h('details', null, h('summary', null, '查看工具列表'), h('ul', null, server.tools.map(tool => h('li', { key: tool.name, style: { marginTop: 10 } }, h('strong', null, tool.name), tool.description && h('p', { style: { whiteSpace: 'pre-wrap', opacity: 0.7 } }, tool.description)))))
           )))
     }
+    function openAppDevelopmentSession(ctx) {
+      const url = new URL(location.href)
+      const session = url.searchParams.get('guanyinAppSession')
+      if (!session || !/^[a-f0-9-]{36}$/i.test(session)) return
+      ctx.effect(() => {
+        let attempts = 0
+        let timer
+        const open = () => {
+          const workspace = ctx.get('uiWorkspace')
+          if (!workspace?.openSession) {
+            if (++attempts < 100) timer = setTimeout(open, 200)
+            return
+          }
+          workspace.openSession(session)
+        }
+        timer = setTimeout(open, 250)
+        return () => clearTimeout(timer)
+      }, 'guanyin: open application development session')
+    }
     function apply(ctx) {
       installEnterpriseSettings(ctx)
       installSessionDeletion(ctx)
+      openAppDevelopmentSession(ctx)
       ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'guanyin-connectors', label: '连接器', order: 16 }, Connectors))
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section', id: 'guanyin-advanced', label: '高级设置', order: 15,

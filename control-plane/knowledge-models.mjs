@@ -72,6 +72,20 @@ export function knowledgeModels(providerFor) {
     }
   };
   return {
+    async lightApp(target, input) {
+      const route = await resolve({ chatProvider: target.providerId, chatModel: target.model }, 'chat');
+      const output = await post(route, '/chat/completions', {
+        model: route.model,
+        [route.tokenField]: Math.min(route.maxOutput, 2048),
+        messages: [
+          { role: 'system', content: target.instruction },
+          { role: 'user', content: JSON.stringify(input) },
+        ],
+      }, 25000);
+      const text = output.choices?.[0]?.message?.content;
+      if (typeof text !== 'string' || text.length > 16000) throw new Error('模型返回无效');
+      return { text };
+    },
     async status(cfg, probe = false) {
       const entries = await Promise.all(
         ["chat", "embedding"].map(async (kind) => {

@@ -1,3 +1,4 @@
+import { lightAppSkillCatalog } from './light-app-capabilities.mjs'
 import Ajv from 'ajv'
 import { DshAdapter, dshEventToApiEvent } from './dsh-adapter.mjs'
 
@@ -42,6 +43,7 @@ export class ApiRunWorker {
     this.concurrency = concurrency
     this.pollMs = pollMs
     this.active = new Set()
+    this.polling = false
   }
 
   start() {
@@ -54,6 +56,8 @@ export class ApiRunWorker {
   stop() { if (this.timer) clearInterval(this.timer); this.timer = undefined }
 
   async tick() {
+    if (this.polling) return
+    this.polling = true
     try {
       await this.store.expireQueuedApiRuns()
       while (this.active.size < this.concurrency) {
@@ -63,6 +67,7 @@ export class ApiRunWorker {
         void this.execute(run.id).catch(error => console.error(`API run ${run.id} failed`, error)).finally(() => this.active.delete(run.id))
       }
     } catch (error) { console.error('API run claim failed', error) }
+    finally { this.polling = false }
   }
 
   async execute(runId) {
@@ -82,37 +87,38 @@ export class ApiRunWorker {
       }
       await this.store.setApiRunSession(run.id, sessionId)
       await this.store.appendApiRunEvent(run.id, 'run.started', { runId: run.id })
-      let submitted = false; let terminal
-      for await (const frame of adapter.follow(sessionId, { signal: execution.signal })) {
-        if (!submitted && frame.type === 'snapshot') {
-          submitted = true
-          await adapter.prompt({ sessionId, content: [{ type: 'text', text: promptText(run.contract, run.input) }] }, { signal: execution.signal })
+      let output
+      if (run.contract?.executor === 'workspace-skills') {
+        output = lightAppSkillCatalog(await adapter.listSkills(sessionId, { signal: execution.signal }), { publicLink: true })
+      } else {
+        let submitted = false; let terminal
+        for await (const frame of adapter.follow(sessionId, { signal: execution.signal })) {
+          if (!submitted && frame.type === 'snapshot') {
+            submitted = true
+            await adapter.prompt({ sessionId, content: [{ type: 'text', text: promptText(run.contract, run.input) }] }, { signal: execution.signal })
+          }
+          finalText += textFromAssistantEvent(frame)
+          const projected = dshEventToApiEvent(frame)
+          if (!projected) continue
+          if (projected.type === 'run.completed' || projected.type === 'run.failed') { terminal = projected; break }
+          await this.store.appendApiRunEvent(run.id, projected.type, projected.data)
         }
-        finalText += textFromAssistantEvent(frame)
-        const projected = dshEventToApiEvent(frame)
-        if (!projected) continue
-        if (projected.type === 'run.completed' || projected.type === 'run.failed') { terminal = projected; break }
-        await this.store.appendApiRunEvent(run.id, projected.type, projected.data)
+        if (terminal?.type === 'run.failed') throw remoteRunError(terminal.data?.error)
+        output = parseModelJson(finalText)
       }
-      if (terminal?.type === 'run.failed') throw remoteRunError(terminal.data?.error)
-      const output = parseModelJson(finalText)
       const validation = validateApiOutput(run.contract, output)
       if (!validation.valid) {
-        const error = new Error('模型返回结果不符合接口输出 Schema')
+        const error = new Error('执行结果不符合接口输出 Schema')
         error.code = 'OUTPUT_SCHEMA_VALIDATION_FAILED'; error.details = validation.errors
         throw error
       }
       await this.store.finishApiRun(run.id, { status: 'succeeded', output })
-      await this.store.appendApiRunEvent(run.id, 'run.completed', { output })
     } catch (error) {
-      const current = await this.store.apiRunById(run.id)
-      if (current?.status === 'cancelled') return
       const timedOut = execution.signal.aborted
       const code = timedOut ? 'EXECUTION_TIMEOUT' : (error.code || 'DSH_EXECUTION_FAILED')
       const message = timedOut ? '接口执行超时' : error.message
-      await this.store.finishApiRun(run.id, { status: timedOut ? 'timed_out' : 'failed', errorCode: code, errorMessage: message })
-      await this.store.appendApiRunEvent(run.id, 'run.failed', { code, message })
-      if (adapter && sessionId) await adapter.cancel(sessionId).catch(() => {})
+      const finished = await this.store.finishApiRun(run.id, { status: timedOut ? 'timed_out' : 'failed', errorCode: code, errorMessage: message })
+      if (finished && adapter && sessionId && run.contract?.executor !== 'workspace-skills') await adapter.cancel(sessionId).catch(() => {})
     } finally { clearTimeout(timeout) }
   }
 }

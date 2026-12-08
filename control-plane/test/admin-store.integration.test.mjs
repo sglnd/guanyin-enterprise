@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import pg from 'pg'
 
 // Run against an isolated database, never a production database.
@@ -77,6 +78,96 @@ test('admin pagination and deletion preserve history while revoking access', { s
       assert.equal((await store.instanceById(instanceId)).status,'running')
     })
     await db.query("UPDATE api_runs SET status='succeeded' WHERE id=$1",[runId])
+    await t.test('global API capacity admits exactly 20 active tasks across concurrent submissions', async () => {
+      const submissions = Array.from({ length: 24 }, () => ({
+        id: randomUUID(), requestId: randomUUID(), instanceId, apiReleaseId: releaseId,
+        credentialId, maxQueueSize: 100, input: {},
+      }))
+      const results = await Promise.all(submissions.map(value => store.createApiRun(value)))
+      try {
+        assert.equal(results.filter(value => value.created).length, 20)
+        assert.equal(results.filter(value => value.capacityFull).length, 4)
+        const admitted = results.findIndex(value => value.created)
+        const retry = await store.createApiRun(submissions[admitted])
+        assert.equal(retry.created, false)
+        assert.equal(retry.run.id, submissions[admitted].id)
+        assert.deepEqual((await store.listApiRunEvents(retry.run.id)).map(event => event.eventType), ['run.queued'])
+        const rejected = submissions[results.findIndex(value => value.capacityFull)]
+        await db.query("UPDATE api_runs SET status='running' WHERE id=$1", [retry.run.id])
+        assert.equal((await store.createApiRun(rejected)).capacityFull, true)
+        await db.query("UPDATE api_runs SET status='succeeded' WHERE id=$1", [retry.run.id])
+        assert.equal((await store.createApiRun(rejected)).created, true)
+      } finally {
+        await db.query('DELETE FROM api_runs WHERE id=ANY($1::uuid[])', [submissions.map(value => value.id)])
+      }
+    })
+    await t.test('terminal run state and SSE events commit together', async () => {
+      const testRuns = []
+      async function enqueue() {
+        const id = randomUUID()
+        await store.createApiRun({ id, requestId: randomUUID(), instanceId, apiReleaseId: releaseId,
+          credentialId, maxQueueSize: 100, input: {} })
+        testRuns.push(id)
+        return id
+      }
+      const connection = await db.connect()
+      let finish
+      try {
+        const id = await enqueue()
+        assert.equal((await store.claimApiRun()).id, id)
+        await store.setApiRunSession(id, 'test-run-session')
+
+        // Pause at event insertion and observe what readers see from another session.
+        await connection.query('BEGIN')
+        await connection.query('LOCK TABLE api_run_events IN SHARE MODE')
+        finish = store.finishApiRun(id, { status: 'succeeded', output: { ok: true } })
+        let waiting = false
+        for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
+          waiting = (await connection.query(`
+            SELECT EXISTS (
+              SELECT 1 FROM pg_locks WHERE relation='api_run_events'::regclass
+                AND mode='RowExclusiveLock' AND NOT granted
+            ) AS waiting`)).rows[0].waiting
+          if (!waiting) await delay(20)
+        }
+        assert.equal(waiting, true)
+        assert.equal((await store.apiRunById(id)).status, 'running')
+        assert.deepEqual((await store.listApiRunEvents(id)).map(event => event.eventType), ['run.queued'])
+        await connection.query('COMMIT')
+        assert.equal((await finish).status, 'succeeded')
+        const events = await store.listApiRunEvents(id, 1)
+        assert.deepEqual(events.map(({ eventType, data }) => ({ eventType, data })),
+          [{ eventType: 'run.completed', data: { output: { ok: true } } }])
+        assert.equal(await store.appendApiRunEvent(id, 'run.progress'), undefined)
+
+        const cancelled = await enqueue()
+        const cancel = await Promise.all([store.cancelApiRun(cancelled, credentialId), store.cancelApiRun(cancelled, credentialId)])
+        assert.equal(cancel.filter(Boolean).length, 1)
+        assert.deepEqual((await store.listApiRunEvents(cancelled, 1)).map(event => event.eventType), ['run.cancelled'])
+
+        const failed = await enqueue()
+        assert.equal((await store.claimApiRun()).id, failed)
+        await store.finishApiRun(failed, { status: 'failed', errorCode: 'TEST_ERROR', errorMessage: '执行失败' })
+        assert.deepEqual((await store.listApiRunEvents(failed, 1))[0].data, { code: 'TEST_ERROR', message: '执行失败' })
+
+        const expired = await enqueue()
+        const abandoned = await enqueue()
+        await db.query(`UPDATE api_releases SET contract='{"queueTimeoutSeconds":1,"executionTimeoutSeconds":1}' WHERE id=$1`, [releaseId])
+        await db.query("UPDATE api_runs SET queued_at=now()-interval '2 minutes' WHERE id=$1", [expired])
+        await db.query("UPDATE api_runs SET status='starting',started_at=now()-interval '2 minutes' WHERE id=$1", [abandoned])
+        assert.equal(await store.expireQueuedApiRuns(), 2)
+        assert.equal((await store.apiRunById(expired)).status, 'timed_out')
+        assert.equal((await store.listApiRunEvents(expired, 1))[0].data.code, 'QUEUE_TIMEOUT')
+        assert.equal((await store.apiRunById(abandoned)).status, 'timed_out')
+        assert.equal((await store.listApiRunEvents(abandoned, 1))[0].data.code, 'EXECUTION_TIMEOUT')
+      } finally {
+        await connection.query('ROLLBACK')
+        connection.release()
+        await finish?.catch(() => {})
+        await db.query("UPDATE api_releases SET contract='{}' WHERE id=$1", [releaseId])
+        await db.query('DELETE FROM api_runs WHERE id=ANY($1::uuid[])', [testRuns])
+      }
+    })
     await t.test('deletion blocks access and new runs, retries, then hides space without erasing audit history',async()=>{
       await store.createAuditLog({id:randomUUID(),actorUserId:memberId,action:'user_chat_input',targetInstanceId:instanceId,details:{}})
       await store.beginSpaceDeletion(instanceId)
