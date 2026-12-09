@@ -101,6 +101,21 @@ func TestPostgresDurableGatewaySessions(t *testing.T) {
 	g.sessionStore = store
 	sid := startSession(t, g)
 	defer store.Delete(context.Background(), key("space-a", "crm")+"/"+sid)
+	expired := sessionRecord{
+		ID: sid + "/expired", Owner: key("space-a", "crm"), Fingerprint: "fixture",
+		Initialize: []byte(`{}`), Expires: time.Now().Add(-time.Hour),
+	}
+	if err = store.Put(ctx, expired); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Delete(context.Background(), expired.ID)
+	if err = store.pruneExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var expiredExists bool
+	if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_gateway_sessions WHERE id=$1)`, expired.ID).Scan(&expiredExists); err != nil || expiredExists {
+		t.Fatal("expired session metadata was not pruned", expiredExists, err)
+	}
 	state := g.state.Load()
 
 	// Use a new gateway and a new database pool, with no in-memory session state.

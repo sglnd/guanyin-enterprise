@@ -194,6 +194,7 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
           <a href="${viewLink(id,true)}" class="secondary" target="_blank" rel="noopener">预览草稿</a>
           ${app.canEnter ? '<button type="button" id="light-develop">在空间会话中开发</button>' : ''}
           ${app.canPublish ? '<button type="button" id="light-publish" class="primary">发布当前草稿</button>' : ''}
+          ${app.canDelete ? '<button type="button" id="light-delete" class="secondary danger">删除应用</button>' : ''}
         </div>
       </header>
       ${app.online ? `<section class="light-live-bar" aria-label="线上应用">
@@ -273,30 +274,37 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
     const status = dialog.querySelector('[role=status]')
     const submit = form.querySelector('button[type=submit]')
     const cancel = form.querySelector('button[type=button]')
+    const launchPath = app.impersonation
+      ? `/api/admin/instances/${app.instanceId}/impersonate`
+      : `/api/instances/${app.instanceId}/launch`
+    const launchSpace = (prepare = false) =>
+      request(prepare ? launchPath + '?prepare=1' : launchPath, { method: 'POST' })
+    let preparing
     let starting = false
     cancel.onclick = () => dialog.close()
     dialog.oncancel = event => { if (starting) event.preventDefault() }
 
-    async function openDevelopment(state, requirement = '') {
+    async function openDevelopment(requirement = '') {
       if (starting) return
       starting = true
       submit.disabled = cancel.disabled = field.disabled = true
       status.textContent = '正在连接所属空间…'
       try {
-        const endpoint = app.impersonation
-          ? `/api/admin/instances/${app.instanceId}/impersonate`
-          : `/api/instances/${app.instanceId}/launch`
-        for (let attempt = 0; attempt < 25; attempt++) {
+        await preparing
+        let entered = false
+        for (let attempt = 0; attempt < 50; attempt++) {
           if (current !== epoch || !root.contains(dialog) || root.classList.contains('hidden')) return
-          const launched = await request(endpoint, { method: 'POST' })
-          if (launched.location === '/') {
+          if (!entered) entered = (await launchSpace()).location === '/'
+          if (entered) {
             if (current !== epoch || root.classList.contains('hidden')) return
             status.textContent = '正在打开开发会话…'
-            const session = state.ready ? state : await api(path + '/development', 'POST', { requirement })
-            if (current === epoch && !root.classList.contains('hidden')) {
-              location.assign('/?guanyinAppSession=' + encodeURIComponent(session.sessionId))
+            const session = await api(path + '/development', 'POST', { requirement })
+            if (!session.starting) {
+              if (current === epoch && !root.classList.contains('hidden')) {
+                location.assign('/?guanyinAppSession=' + encodeURIComponent(session.sessionId))
+              }
+              return
             }
-            return
           }
           status.textContent = '空间正在启动，启动后会自动打开会话。'
           await new Promise(resolve => setTimeout(resolve, 2400))
@@ -322,11 +330,17 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
         event.preventDefault()
         const requirement = field.value.trim()
         if (newSession && !requirement) { status.textContent = '请填写开发需求。'; return }
-        void openDevelopment(state, requirement).catch(showDevelopmentError)
+        void openDevelopment(requirement).catch(showDevelopmentError)
       }
       dialog.showModal()
-      if (newSession) field.focus()
-      else await openDevelopment(state).catch(showDevelopmentError)
+      if (newSession) {
+        field.focus()
+        preparing = launchSpace(true).then(result => {
+          if (result.starting && dialog.open && !starting) status.textContent = '空间正在启动，可以先填写开发需求。'
+        }).catch(error => {
+          if (dialog.open && !starting) showDevelopmentError(error)
+        })
+      } else await openDevelopment().catch(showDevelopmentError)
     }
 
     const bind = (selector, action) => {
@@ -358,6 +372,14 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
       if (!await confirmAction('下线这个应用？', '线上链接将暂停访问。', '下线', true)) return
       await api(path + '/offline', 'POST')
       await detail(id)
+    })
+    bind('#light-delete', async () => {
+      if (!await confirmAction(`删除「${app.name}」？`, '应用将从列表移除，已发布链接将停止访问。', '删除应用', true)) return
+      await api(path, 'DELETE', { revision: app.revision })
+      if (current !== epoch) return
+      selected = ''
+      toast('应用已删除')
+      await list()
     })
     root.querySelectorAll('[data-version]').forEach(button => {
       button.onclick = () => perform(button, async () => {

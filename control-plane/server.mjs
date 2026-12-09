@@ -597,11 +597,12 @@ async function provision(instance) {
   await createResource('Deployment',deploymentResource)
 }
 
-async function refreshInstanceStatus(instance) {
+async function refreshInstanceStatus(instance, { currentRevision = false } = {}) {
   if (instance.status === 'deleting') return
   try {
     const deployment = await k8sRequest('GET', `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/dsh-${instance.slug}`)
-    instance.status = deployment.spec?.replicas === 0 ? 'stopped' : deployment.status?.readyReplicas > 0 ? 'running' : 'starting'
+    const ready = currentRevision ? modelSyncDeploymentReady(deployment) : deployment.status?.readyReplicas > 0
+    instance.status = deployment.spec?.replicas === 0 ? 'stopped' : ready ? 'running' : 'starting'
   } catch { instance.status = 'error' }
   await store.updateInstance(instance.id, { status: instance.status })
 }
@@ -755,8 +756,10 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
   if (!instance || instance.id !== app.instance_id) {
     throw Object.assign(new Error('请先进入应用所属空间'), { status: 403 })
   }
+  if (!/^0\.2\.1($|[-.])/.test(instance.version || '')) {
+    throw Object.assign(new Error('应用开发需要启用应用会话能力的 DSH 0.2.1 空间'), { status: 409 })
+  }
   const previous = await store.lightApps.development(app.id, user.id)
-  if (previous?.seeded) return previous.sessionId
   if (!previous && !requirement) return null
   if (developmentRequests.size >= 3) {
     throw Object.assign(new Error('开发会话正在准备，请稍后再试'), { status: 429 })
@@ -764,14 +767,26 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
   const key = `${app.id}:${user.id}`
   if (developmentRequests.has(key)) throw Object.assign(new Error('开发会话正在准备，请稍后再试'), { status: 409 })
   developmentRequests.add(key)
+  let stage = 'workspace'
   try {
-    const adapter = await adapterForRun({ instanceId: instance.id, instanceSlug: instance.slug })
+    await refreshInstanceStatus(instance, { currentRevision: true })
+    if (instance.status === 'stopped' || instance.status === 'stopping') {
+      await scaleInstance(instance, 1)
+      return { starting: true }
+    }
+    if (instance.status === 'starting' || instance.status === 'provisioning') return { starting: true }
+    if (instance.status !== 'running') {
+      throw Object.assign(new Error('无法确认空间运行状态，请在空间管理中查看部署状态'), { status: 502 })
+    }
     markInstanceActive(instance.id)
-    return await store.lightApps.develop(app.id, user.id, requirement, async (draft, markCreated) => {
+    stage = 'session'
+    const adapter = await adapterForRun({ instanceId: instance.id, instanceSlug: instance.slug })
+    const sessionId = await store.lightApps.develop(app.id, user.id, requirement, async (draft, markCreated) => {
       const { sessionId, requestId } = draft
       if (!draft.created) {
         const result = await adapter.initializeDefaultWorkspace()
         const workspaceId = result?.workspace?.workspaceId
+        if (!workspaceId) throw new Error('空间未返回默认工作区')
         const created = await adapter.createSession({ workspaceId, sessionId })
         if (created.sessionId !== sessionId) throw new Error('空间没有接受指定会话标识')
         await markCreated()
@@ -795,13 +810,30 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
           tenantId: instance.tenantId, impersonated: instance.impersonated, ip: clientIp(req),
         },
       })
+      stage = 'prompt'
       const response = await adapter.prompt({ sessionId, requestId, content: [{ type: 'text', text }], actor: { userId: user.id, source: 'web' } })
       if (!response?.accepted) throw new Error('空间没有接受开发需求')
+    }, async sessionId => {
+      try {
+        await adapter.listSkills(sessionId)
+        return true
+      } catch (error) {
+        if (error.code === 'session/not-found' || error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return false
+        throw error
+      }
     })
+    return sessionId ? { sessionId } : null
   } catch (error) {
     if (error.status) throw error
-    console.error('light app development session unavailable', { space: instance.id, code: error.code || error.name })
-    throw Object.assign(new Error('空间未能准备开发会话，请确认空间运行正常后重试'), { status: 502 })
+    const code = error.code || error.cause?.code || error.name
+    console.error('light app development session unavailable', { space: instance.id, stage, code, httpStatus: error.httpStatus })
+    if (stage === 'session' && (code === 'ECONNREFUSED' || error.httpStatus === 503)) return { starting: true }
+    const message = error.httpStatus === 404
+      ? '当前 DSH 镜像未提供所需的应用会话接口，请核对空间是否已升级到观因企业版 DSH 0.2.1-rc.3-gy.ent.12 或兼容版本'
+      : stage === 'prompt'
+        ? '开发会话已创建，空间未能接收开发需求。请检查空间的模型配置或稍后重试'
+        : '空间未能准备开发会话，请检查 DSH 服务就绪状态与控制台日志后重试'
+    throw Object.assign(new Error(message), { status: 502 })
   } finally { developmentRequests.delete(key) }
 }
 
@@ -1070,10 +1102,13 @@ async function api(req, res, path) {
   if (launch && req.method === 'POST') {
     const instance = await store.instanceOwnedByUser(launch[1], user.id)
     if (!instance) return sendJson(res, 403, { error: '无权访问该实例' })
-    await refreshInstanceStatus(instance)
+    const prepare = new URL(req.url, 'http://localhost').searchParams.get('prepare') === '1'
+    await refreshInstanceStatus(instance, { currentRevision: prepare })
+    if (prepare && instance.status === 'error') return sendJson(res, 502, { error: '无法读取空间部署状态，请在空间管理中检查' })
     if (instance.status === 'stopped' || instance.status === 'stopping') { await scaleInstance(instance, 1); return sendJson(res, 202, { starting: true }) }
     if (instance.status !== 'running') return sendJson(res, 202, { starting: true })
     markInstanceActive(instance.id)
+    if (prepare) return sendJson(res, 200, { ready: true })
     await audit({ actorUserId: user.id, action: 'dsh_enter', targetInstanceId: instance.id, targetUserId: user.id, details: { runtimeVersion: instance.version, accessRole: instance.accessRole, ip: clientIp(req) } })
     return sendJson(res, 200, { location: '/' }, { 'set-cookie': `${ENTERPRISE_INSTANCE_COOKIE}=${instance.id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL / 1000}` })
   }
@@ -1401,7 +1436,8 @@ async function api(req, res, path) {
   if (impersonate && req.method === 'POST') {
     const instance = await store.instanceById(impersonate[1])
     if (!instance) return sendJson(res, 404, { error: '实例不存在' })
-    await refreshInstanceStatus(instance)
+    const prepare = new URL(req.url, 'http://localhost').searchParams.get('prepare') === '1'
+    await refreshInstanceStatus(instance, { currentRevision: prepare })
     if (instance.status === 'stopped' || instance.status === 'stopping') {
       await scaleInstance(instance, 1)
       await audit({ actorUserId: user.id, action: 'admin_instance_start', targetInstanceId: instance.id, details: { source: 'admin_impersonation', ip: clientIp(req) } })
@@ -1409,6 +1445,10 @@ async function api(req, res, path) {
     }
     if (instance.status === 'starting' || instance.status === 'provisioning') return sendJson(res, 202, { starting: true, message: '空间正在启动，请等待运行中后再次进入' })
     if (instance.status !== 'running') return sendJson(res, 409, { error: '实例尚未就绪，请先启动并等待运行中' })
+    if (prepare) {
+      markInstanceActive(instance.id)
+      return sendJson(res, 200, { ready: true })
+    }
     await audit({ actorUserId: user.id, action: 'admin_impersonation_start', targetInstanceId: instance.id, details: { source: 'space_management', ip: clientIp(req) } })
     await store.grantAdminAccess(cookies(req).sessionToken, instance.id, Date.now() + SESSION_TTL)
     markInstanceActive(instance.id)

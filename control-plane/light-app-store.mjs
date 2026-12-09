@@ -24,6 +24,8 @@ export class LightAppStore {
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS access_mode text NOT NULL DEFAULT 'login'
         CHECK (access_mode IN ('login','link'));
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS draft_operations jsonb;
+      ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+      ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES users(id);
       CREATE INDEX IF NOT EXISTS light_apps_space_idx ON light_apps(instance_id);
       CREATE TABLE IF NOT EXISTS light_app_releases (
         app_id uuid NOT NULL REFERENCES light_apps(id),
@@ -68,7 +70,7 @@ export class LightAppStore {
     const viewer = [user.id, user.tenantId, user.role === 'platform_admin']
     const visible = `FROM light_apps a JOIN instances i ON i.id=a.instance_id
       LEFT JOIN instance_members m ON m.instance_id=i.id AND m.user_id=$1
-      WHERE i.deleted_at IS NULL AND i.status<>'deleting'
+      WHERE a.deleted_at IS NULL AND i.deleted_at IS NULL AND i.status<>'deleting'
         AND ($3 OR m.user_id IS NOT NULL OR (a.online AND i.tenant_id=$2 AND $1=ANY(a.audience)))`
     const columns = `a.id,a.name,a.instance_id AS "instanceId",i.name AS "spaceName",
       a.active_version AS version,a.online,
@@ -108,7 +110,7 @@ export class LightAppStore {
 
   async forSpace(instanceId) {
     const { rows } = await this.pool.query(
-      'SELECT id,name,revision FROM light_apps WHERE instance_id=$1 ORDER BY created_at DESC', [instanceId],
+      'SELECT id,name,revision FROM light_apps WHERE instance_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC', [instanceId],
     )
     return rows
   }
@@ -117,7 +119,7 @@ export class LightAppStore {
     return (await this.pool.query(`
       SELECT a.*, i.tenant_id, i.name AS space_name
       FROM light_apps a JOIN instances i ON i.id=a.instance_id
-      WHERE a.id=$1 AND i.deleted_at IS NULL AND i.status<>'deleting'`, [id])).rows[0]
+      WHERE a.id=$1 AND a.deleted_at IS NULL AND i.deleted_at IS NULL AND i.status<>'deleting'`, [id])).rows[0]
   }
 
   async create(instanceId, name, files) {
@@ -128,7 +130,7 @@ export class LightAppStore {
       const result = await client.query(`
         INSERT INTO light_apps(instance_id,name,draft)
         SELECT i.id,$2,$3 FROM instances i WHERE i.id=$1 AND i.deleted_at IS NULL AND i.status<>'deleting'
-          AND (SELECT count(*) FROM light_apps WHERE instance_id=i.id)<20 RETURNING id`,
+          AND (SELECT count(*) FROM light_apps WHERE instance_id=i.id AND deleted_at IS NULL)<20 RETURNING id`,
       [instanceId, name, JSON.stringify(files)])
       await client.query('COMMIT')
       return result.rows[0]
@@ -145,7 +147,7 @@ export class LightAppStore {
       UPDATE light_apps SET draft=$3,revision=revision+1,
         draft_operations=CASE WHEN $4::jsonb IS NULL THEN draft_operations
           WHEN $4::jsonb=operations THEN NULL ELSE $4::jsonb END
-      WHERE id=$1 AND revision=$2 AND EXISTS (
+      WHERE id=$1 AND revision=$2 AND deleted_at IS NULL AND EXISTS (
         SELECT 1 FROM instances i WHERE i.id=light_apps.instance_id AND i.deleted_at IS NULL AND i.status<>'deleting'
       ) RETURNING revision,draft_operations IS NOT NULL AS "pendingCapabilities"`,
     [id, revision, JSON.stringify(files), operations === undefined ? null : JSON.stringify(operations)])).rows[0]
@@ -154,7 +156,7 @@ export class LightAppStore {
   async configure(id, operations, audience, revision, accessMode) {
     return (await this.pool.query(`
       UPDATE light_apps SET operations=$2,draft_operations=NULL,audience=$3,access_mode=$5,revision=revision+1
-      WHERE id=$1 AND revision=$4 RETURNING revision`,
+      WHERE id=$1 AND revision=$4 AND deleted_at IS NULL RETURNING revision`,
     [id, JSON.stringify(operations), audience, revision, accessMode])).rows[0]
   }
 
@@ -162,7 +164,7 @@ export class LightAppStore {
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
-      const app = (await client.query('SELECT revision,draft_operations FROM light_apps WHERE id=$1 FOR UPDATE', [id])).rows[0]
+      const app = (await client.query('SELECT revision,draft_operations FROM light_apps WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [id])).rows[0]
       if (app?.revision !== revision) {
         await client.query('ROLLBACK')
         return
@@ -188,17 +190,30 @@ export class LightAppStore {
 
   async release(id, version) {
     return (await this.pool.query(`
-      SELECT files,operations,access_mode FROM light_app_releases WHERE app_id=$1 AND version=$2`, [id, version])).rows[0]
+      SELECT r.files,r.operations,r.access_mode FROM light_app_releases r
+      JOIN light_apps a ON a.id=r.app_id
+      WHERE r.app_id=$1 AND r.version=$2 AND a.deleted_at IS NULL`, [id, version])).rows[0]
   }
 
   async activate(id, version) {
     return (await this.pool.query(`
-      UPDATE light_apps SET active_version=$2,online=true WHERE id=$1
+      UPDATE light_apps SET active_version=$2,online=true WHERE id=$1 AND deleted_at IS NULL
       AND EXISTS (SELECT 1 FROM light_app_releases WHERE app_id=$1 AND version=$2)`, [id, version])).rowCount > 0
   }
 
   async offline(id) {
-    await this.pool.query('UPDATE light_apps SET online=false WHERE id=$1', [id])
+    return (await this.pool.query('UPDATE light_apps SET online=false WHERE id=$1 AND deleted_at IS NULL', [id])).rowCount > 0
+  }
+
+  async remove(id, revision, actorId, isAdmin) {
+    return (await this.pool.query(`
+      UPDATE light_apps a SET deleted_at=now(),deleted_by=$3,online=false,revision=a.revision+1
+      WHERE a.id=$1 AND a.revision=$2 AND a.deleted_at IS NULL
+        AND ($4 OR EXISTS (
+          SELECT 1 FROM instance_members m
+          WHERE m.instance_id=a.instance_id AND m.user_id=$3 AND m.access_role='owner'
+        ))`,
+    [id, revision, actorId, isAdmin])).rowCount > 0
   }
 
   async releases(id) {
@@ -220,10 +235,11 @@ export class LightAppStore {
     )).rows[0]
   }
 
-  async develop(appId, userId, requirement, run) {
+  async develop(appId, userId, requirement, run, sessionExists) {
     if (requirement) {
       await this.pool.query(`
-        INSERT INTO light_app_development(app_id,user_id,requirement) VALUES($1,$2,$3)
+        INSERT INTO light_app_development(app_id,user_id,requirement)
+        SELECT id,$2,$3 FROM light_apps WHERE id=$1 AND deleted_at IS NULL
         ON CONFLICT(app_id,user_id) DO NOTHING`, [appId, userId, requirement])
     }
     const client = await this.pool.connect()
@@ -231,9 +247,19 @@ export class LightAppStore {
       await client.query('BEGIN')
       const { rows } = await client.query(`
         SELECT session_id AS "sessionId",request_id AS "requestId",requirement,created,seeded
-        FROM light_app_development WHERE app_id=$1 AND user_id=$2 FOR UPDATE NOWAIT`, [appId, userId])
+        FROM light_app_development d WHERE app_id=$1 AND user_id=$2
+          AND EXISTS (SELECT 1 FROM light_apps a WHERE a.id=d.app_id AND a.deleted_at IS NULL)
+        FOR UPDATE OF d NOWAIT`, [appId, userId])
       const state = rows[0]
       let error
+      if (state?.created && sessionExists && !await sessionExists(state.sessionId)) {
+        const { rows: [replacement] } = await client.query(`
+          UPDATE light_app_development
+          SET session_id=gen_random_uuid(),request_id=gen_random_uuid(),created=false,seeded=false
+          WHERE app_id=$1 AND user_id=$2
+          RETURNING session_id AS "sessionId",request_id AS "requestId",created,seeded`, [appId, userId])
+        Object.assign(state, replacement)
+      }
       if (state && !state.seeded) {
         try {
           await run(state, async () => {
@@ -257,8 +283,9 @@ export class LightAppStore {
   async startCall({ app, user, operation, target }) {
     return (await this.pool.query(`
       INSERT INTO light_app_calls(app_id,actor_id,version,operation,target,status)
-      VALUES($1,$2,$3,$4,$5,'running') RETURNING id`,
-    [app.id, user?.id ?? null, app.active_version, operation, JSON.stringify(target)])).rows[0].id
+      SELECT id,$2,$3,$4,$5,'running' FROM light_apps WHERE id=$1 AND deleted_at IS NULL
+      FOR SHARE RETURNING id`,
+    [app.id, user?.id ?? null, app.active_version, operation, JSON.stringify(target)])).rows[0]?.id
   }
 
   async finishCall(id, status) {

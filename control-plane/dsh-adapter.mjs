@@ -45,7 +45,7 @@ export class DshAdapter {
       signal: signal || timeout,
     })
     const data = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(data.error || `DSH Adapter 返回 HTTP ${response.status}`)
+    if (!response.ok) throw Object.assign(new Error(data.error || `DSH Adapter 返回 HTTP ${response.status}`), { httpStatus: response.status })
     return parseRpc(method, data)
   }
 

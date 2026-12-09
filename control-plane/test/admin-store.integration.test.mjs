@@ -168,6 +168,21 @@ test('admin pagination and deletion preserve history while revoking access', { s
         await db.query('DELETE FROM api_runs WHERE id=ANY($1::uuid[])', [testRuns])
       }
     })
+    await t.test('MCP call records list the last 72 hours and purge expired rows in batches', async () => {
+      await db.query(`INSERT INTO mcp_gateway_calls (tool,status,duration_ms,created_at)
+        SELECT 'retention-expired',200,1,now()-interval '73 hours' FROM generate_series(1,5001)
+        UNION ALL SELECT 'retention-recent',200,1,now()-interval '71 hours'`)
+      try {
+        const listing = await store.listMcpGatewayCalls()
+        assert.ok(listing.calls.some(call => call.tool === 'retention-recent'))
+        assert.ok(listing.calls.every(call => call.tool !== 'retention-expired'))
+        await store.purgeMcpGatewayCalls()
+        const { rows } = await db.query("SELECT tool FROM mcp_gateway_calls WHERE tool IN ('retention-expired','retention-recent')")
+        assert.deepEqual(rows.map(row => row.tool), ['retention-recent'])
+      } finally {
+        await db.query("DELETE FROM mcp_gateway_calls WHERE tool IN ('retention-expired','retention-recent')")
+      }
+    })
     await t.test('deletion blocks access and new runs, retries, then hides space without erasing audit history',async()=>{
       await store.createAuditLog({id:randomUUID(),actorUserId:memberId,action:'user_chat_input',targetInstanceId:instanceId,details:{}})
       await store.beginSpaceDeletion(instanceId)

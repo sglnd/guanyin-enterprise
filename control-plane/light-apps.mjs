@@ -196,6 +196,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
     return {
       admin, audience, enter: admin || Boolean(member), impersonation: admin && !member, develop: admin || Boolean(member),
       publish: admin || ['owner', 'operator'].includes(member?.accessRole),
+      remove: admin || member?.accessRole === 'owner',
     }
   }
 
@@ -274,6 +275,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
     try {
       const { instruction, ...auditTarget } = target
       const id = await apps.startCall({ app: preview ? { ...app, active_version: 0 } : app, user, operation, target: auditTarget })
+      if (!id) fail(404, '应用不存在')
       let result
       try {
         const source = await checkTarget(platform, app, target)
@@ -394,9 +396,10 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
       if (action === 'development' && method === 'POST') {
         const { requirement = '' } = await bodyJson(req)
         if (typeof requirement !== 'string' || requirement.length > 6000) fail(400, '开发需求最多 6000 字')
-        const sessionId = await startDevelopment({ req, user, app, requirement: requirement.trim() })
-        if (!sessionId) fail(400, '请先填写应用开发需求')
-        return sendJson(res, 200, { sessionId })
+        const result = await startDevelopment({ req, user, app, requirement: requirement.trim() })
+        if (result?.starting) return sendJson(res, 202, result)
+        if (!result?.sessionId) fail(400, '请先填写应用开发需求或刷新应用状态')
+        return sendJson(res, 200, result)
       }
       if (action === 'draft' && method === 'GET') {
         return sendJson(res, 200, { name: app.name, files: app.draft, version: app.revision })
@@ -406,12 +409,17 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
           id: app.id, name: app.name, instanceId: app.instance_id, spaceName: app.space_name,
           revision: app.revision, online: app.online, version: app.active_version,
           accessMode: app.access_mode,
-          canPublish: access.publish, canConfigure: access.admin, canEnter: access.enter, impersonation: access.impersonation,
+          canPublish: access.publish, canDelete: access.remove, canConfigure: access.admin, canEnter: access.enter, impersonation: access.impersonation,
           pendingCapabilities: app.draft_operations !== null,
           operations: access.admin ? app.draft_operations ?? app.operations : Object.keys(app.draft_operations ?? app.operations),
           ...(access.admin && { audience: app.audience, ...await targets(app.instance_id, app.tenant_id) }),
           releases: await apps.releases(app.id), calls: access.publish ? await apps.calls(app.id) : [],
         })
+      }
+      if (!action && method === 'DELETE' && access.remove) {
+        const { revision } = await bodyJson(req)
+        if (!await apps.remove(app.id, validRevision(revision), user.id, access.admin)) conflict()
+        return sendJson(res, 200, { ok: true })
       }
       if (action === 'draft' && method === 'PUT') {
         const { files, revision } = await bodyJson(req)
@@ -439,7 +447,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
           return sendJson(res, 200, { version })
         }
         if (action === 'offline') {
-          await apps.offline(app.id)
+          if (!await apps.offline(app.id)) fail(404, '应用不存在')
           return sendJson(res, 200, { ok: true })
         }
       }

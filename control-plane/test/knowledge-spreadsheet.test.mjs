@@ -31,7 +31,7 @@ test("merged XLSX groups stay together and draft provenance comes from the parse
   const kb = new Knowledge({ query: async () => ({ rowCount: 1 }) });
   kb.models = { draft: async () => ({ content: "## 检查结果" }) };
   const result = await kb.draftDocument(
-    { filename: "test.xlsx" }, {}, parsed.content, { generateMetadata: false }, parsed.sheets,
+    { filename: "test.xlsx" }, {}, parsed.content, { generateMetadata: false }, { sheets: parsed.sheets },
   );
   assert.match(result.draft, /来源范围：.*设备检查，第 2–4 行/);
   assert.deepEqual(result.quotes, []);

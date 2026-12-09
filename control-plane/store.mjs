@@ -1058,8 +1058,9 @@ export async function setMcpGatewayToken(instanceId, token) {
   await pool.query(`INSERT INTO mcp_gateway_tokens(instance_id,token_hash) VALUES($1,$2)
     ON CONFLICT(instance_id) DO UPDATE SET token_hash=excluded.token_hash WHERE mcp_gateway_tokens.token_hash<>excluded.token_hash`, [instanceId,createHash('sha256').update(token).digest('hex')])
 }
-const mcpCallCutoff = "now() - interval '1 month'"
+const mcpCallCutoff = "now() - interval '72 hours'"
 const mcpCallPageSize = 20
+const mcpCallPurgeBatchSize = 5000
 
 export async function listMcpGatewayCalls(page = 1) {
   const { rows } = await pool.query(`
@@ -1087,7 +1088,17 @@ export async function listMcpGatewayCalls(page = 1) {
 }
 
 export async function purgeMcpGatewayCalls() {
-  await pool.query(`DELETE FROM mcp_gateway_calls WHERE created_at < ${mcpCallCutoff}`)
+  // Each batch commits independently. Replicas skip rows being deleted by another worker.
+  let deleted
+  do {
+    const result = await pool.query(`
+      WITH expired AS (
+        SELECT id FROM mcp_gateway_calls WHERE created_at < ${mcpCallCutoff}
+        ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM mcp_gateway_calls calls USING expired WHERE calls.id = expired.id`, [mcpCallPurgeBatchSize])
+    deleted = result.rowCount
+  } while (deleted === mcpCallPurgeBatchSize)
 }
 
 export async function spaceNetworkPolicy(instanceId) {

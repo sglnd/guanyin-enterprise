@@ -1,24 +1,31 @@
 // Adapted from the Guanzhi file importer; worker-isolated parsing only.
 import { KnowledgeError as HttpError } from "./knowledge.mjs";
-import mammoth from "mammoth";
+import { readWordBlocks, wordText } from "./knowledge-word.mjs";
+import { readPdfPages } from "./knowledge-pdf.mjs";
+import { MAX_WIKI_CHARACTERS } from "./knowledge-processing.mjs";
+import { supportsStructuredImport } from "./public/app-knowledge-limits.js";
 import ExcelJS from "exceljs";
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 export async function parseFile(filename, bytes) {
   const ext = filename.split(".").pop().toLowerCase(),
     parts = [],
     locations = [],
     sheets = [];
-  const add = (location, text) => {
+  let wordBlocks, pdfPages, markdown;
+  const structured = supportsStructuredImport(filename);
+  let extractedLength = 0;
+  const add = (location, text, includeLocation = true) => {
     if (!text.trim()) return;
-    parts.push("[" + location + "]\n" + text);
+    const part = includeLocation ? `[${location}]\n${text}` : text;
+    extractedLength += part.length + (parts.length ? 2 : 0);
+    parts.push(part);
     locations.push({ location });
-    if (parts.join("\n\n").length > 18000)
+    if (extractedLength > (structured ? MAX_WIKI_CHARACTERS : 18000))
       throw new HttpError(413, "extracted_text_too_long");
   };
   try {
     if (ext === "docx") {
-      const { value } = await mammoth.extractRawText({ buffer: bytes });
-      value.split(/\n\s*\n/).forEach((p, i) => add("段落 " + (i + 1), p));
+      wordBlocks = await readWordBlocks(bytes);
+      for (const block of wordBlocks) add(block.label, wordText(block), block.kind !== "table");
     } else if (ext === "xlsx") {
       const workbook = new ExcelJS.Workbook();
       await workbook.xlsx.load(bytes);
@@ -55,33 +62,32 @@ export async function parseFile(filename, bytes) {
     } else if (ext === "pdf") {
       if (bytes.subarray(0, 5).toString() !== "%PDF-")
         throw new HttpError(400, "invalid_file");
-      const task = getDocument({
-        data: new Uint8Array(bytes),
-        isEvalSupported: false,
-        useSystemFonts: true,
-        disableFontFace: true,
+      pdfPages = [];
+      await readPdfPages(bytes, 200, (number, text, imageOnly) => {
+        pdfPages.push({ number, text, imageOnly });
+        const note = imageOnly ? "此页含图像，未提取到文字，可能需要 OCR。" : "此页未提取到文字。";
+        add(`第 ${number} 页`, text.trim() ? text : note);
       });
-      const pdf = await task.promise;
-      try {
-        if (pdf.numPages > 200) throw new HttpError(413, "pdf_too_many_pages");
-        for (let page = 1; page <= pdf.numPages; page++) {
-          const text = await (await pdf.getPage(page)).getTextContent();
-          const content = text.items
-            .map((x) => x.str + (x.hasEOL ? "\n" : " "))
-            .join("");
-          if (!content.trim()) throw new HttpError(422, "pdf_requires_ocr");
-          add("第 " + page + " 页", content);
-        }
-      } finally {
-        await task.destroy();
-      }
-    } else if (["txt", "md"].includes(ext)) {
+      if (!pdfPages.some((p) => p.text.trim())) throw new HttpError(422, "pdf_requires_ocr");
+    } else if (ext === "md") {
+      markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      add("全文", markdown, false);
+    } else if (ext === "txt") {
       add("全文", new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } else throw new HttpError(415, "unsupported_file");
   } catch (e) {
     if (e instanceof HttpError) throw e;
+    if (e instanceof RangeError && ["word_table_too_large", "extracted_text_too_long", "pdf_too_many_pages"].includes(e.message))
+      throw new HttpError(413, e.message);
     throw new HttpError(422, "file_parse_failed");
   }
   if (!parts.length) throw new HttpError(422, "empty_document");
-  return { content: parts.join("\n\n"), locations, ...(ext === "xlsx" && { sheets }) };
+  return {
+    content: parts.join("\n\n"),
+    locations,
+    ...(ext === "xlsx" && { sheets }),
+    ...(wordBlocks && { wordBlocks }),
+    ...(pdfPages && { pdfPages }),
+    ...(markdown && { markdown }),
+  };
 }

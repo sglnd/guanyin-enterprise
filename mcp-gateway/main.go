@@ -48,21 +48,24 @@ type call struct {
 	Duration            int64
 }
 type gateway struct {
-	state        atomic.Pointer[snapshot]
-	mu           sync.Mutex
-	adoptMu      sync.Mutex
-	createMu     sync.Mutex
-	limits       map[string]*usage
-	sessions     map[string]*session
-	sessionStore sessionStore
-	client       *http.Client
-	audit        chan call
+	state          atomic.Pointer[snapshot]
+	mu             sync.Mutex
+	sessionKeys    [256]sync.Mutex
+	sessionWrites  chan struct{}
+	sessionBytes   int
+	sessionPending int
+	sessionLogs    [sessionLogKinds]atomic.Int64
+	limits         map[string]*usage
+	sessions       map[string]*session
+	sessionStore   sessionStore
+	client         *http.Client
+	audit          chan call
 }
 
 func key(space, server string) string { return space + "/" + server }
 func digest(s string) string          { b := sha256.Sum256([]byte(s)); return hex.EncodeToString(b[:]) }
 func newGateway() *gateway {
-	return &gateway{limits: map[string]*usage{}, sessions: map[string]*session{}, audit: make(chan call, 4096), client: &http.Client{Transport: &http.Transport{MaxIdleConns: 256, MaxIdleConnsPerHost: 64, MaxConnsPerHost: 256, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &gateway{limits: map[string]*usage{}, sessions: map[string]*session{}, sessionWrites: make(chan struct{}, 1), audit: make(chan call, 4096), client: &http.Client{Transport: &http.Transport{MaxIdleConns: 256, MaxIdleConnsPerHost: 64, MaxConnsPerHost: 256, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (g *gateway) fresh() bool {
 	s := g.state.Load()
@@ -201,16 +204,25 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, status, "method_not_allowed")
 		return
 	}
-	if !g.acquire(k, p) {
+	limitKey, limitPolicy := k, p
+	if r.Method == http.MethodDelete {
+		// A busy workspace must still be able to release sessions. Give
+		// authenticated cleanup its own bounded budget.
+		limitKey += "/delete"
+		limitPolicy.Concurrency = 4
+		limitPolicy.RPM = 120
+	}
+	if !g.acquire(limitKey, limitPolicy) {
 		status = 429
 		fail(w, status, "space_limit_exceeded")
 		return
 	}
-	defer g.release(k)
+	defer g.release(limitKey)
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	resp, err := g.forwardSession(ctx, r, p, k, body, msg)
 	if err != nil {
+		w.Header().Set("X-Guanyin-MCP-Error-Source", "gateway")
 		status = 502
 		var failure *sessionFailure
 		message := "session_recovery_failed"
@@ -222,6 +234,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		w.Header().Set("X-Guanyin-MCP-Error-Source", "upstream")
+	}
 	if resp.Header.Get("X-Guanyin-Replay-Required") == "1" {
 		// HTTP 200 carries a JSON-RPC error; do not audit it as a successful tool call.
 		defer func() { status = 409 }()
@@ -231,6 +246,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data, err := readDiscoveryResponse(resp.Body, resp.Header.Get("Content-Type"), msg.ID, p)
 		if err != nil {
 			status = 502
+			w.Header().Set("X-Guanyin-MCP-Error-Source", "gateway")
 			fail(w, status, "invalid_discovery")
 			return
 		}
@@ -571,12 +587,18 @@ func main() {
 	defer pool.Close()
 	g := newGateway()
 	storeCtx, storeCancel := context.WithTimeout(ctx, 30*time.Second)
-	g.sessionStore, e = initSessionStore(storeCtx, pool)
+	store, e := initSessionStore(storeCtx, pool)
 	storeCancel()
 	if e != nil {
 		log.Fatal("MCP session store initialization failed: ", e)
 	}
+	g.sessionStore = store
 	go g.sync(ctx, pool)
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		g.sweepSessions(ctx, store)
+	}()
 	auditCtx, auditCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { g.writeAudit(auditCtx, pool); close(done) }()
@@ -585,11 +607,15 @@ func main() {
 		port = "8080"
 	}
 	srv := &http.Server{Addr: ":" + port, Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(c)
+		if err := srv.Shutdown(c); err != nil {
+			_ = srv.Close()
+		}
 	}()
 	proxyServer := &http.Server{Addr: ":8081", Handler: http.HandlerFunc(g.proxy), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32 << 10}
 	go func() {
@@ -602,6 +628,12 @@ func main() {
 	if e := srv.ListenAndServe(); e != nil && e != http.ErrServerClosed {
 		log.Fatal(e)
 	}
+	stop()
+	<-shutdownDone
+	<-sweepDone
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
+	g.retireSessions(cleanupCtx, time.Now(), true)
+	cancelCleanup()
 	auditCancel()
 	<-done
 }

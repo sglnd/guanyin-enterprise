@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { chunks, vector, cosine } from "../knowledge.mjs";
 import { parseFileIsolated } from "../knowledge-isolated.mjs";
+import { wordSections } from "../knowledge-word.mjs";
+import { markdownSections, markdownWikiChunks } from "../knowledge-markdown.mjs";
+import { wordTable } from "./fixtures/word-table.mjs";
+import { pdfFixture, pdfImage, pdfTable, pdfText } from "./fixtures/pdf.mjs";
 test("knowledge vectors reject corrupt dimensions and chunk without losing text", () => {
   const text = "中文测试。".repeat(1000);
   assert.equal(chunks(text).join(""), text);
@@ -64,38 +68,69 @@ test("knowledge parser extracts DOCX paragraphs and XLSX cell locations", async 
   );
 });
 
-test("text PDF imports with page provenance; empty PDF requires OCR", async () => {
-  function pdf(text) {
-    const stream = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
-    const objects = [
-      "<< /Type /Catalog /Pages 2 0 R >>",
-      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-      `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
-    ];
-    let out = "%PDF-1.4\n",
-      offsets = [0];
-    objects.forEach((o, i) => {
-      offsets.push(Buffer.byteLength(out));
-      out += `${i + 1} 0 obj\n${o}\nendobj\n`;
-    });
-    const start = Buffer.byteLength(out);
-    out +=
-      `xref\n0 6\n0000000000 65535 f \n` +
-      offsets
-        .slice(1)
-        .map((x) => `${String(x).padStart(10, "0")} 00000 n \n`)
-        .join("") +
-      `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${start}\n%%EOF`;
-    return Buffer.from(out);
-  }
-  assert.match(
-    (await parseFileIsolated("manual.pdf", pdf("Disk usage is high."))).content,
-    /Disk usage is high/,
-  );
+test("Word table splits preserve row and column context for models and search", async () => {
+  const parsed = await parseFileIsolated("table.docx", await wordTable());
+  const table = parsed.wordBlocks.find((block) => block.kind === "table");
+  assert.deepEqual(table.rows, [
+    ["设备字段", "设备字段", "指标"],
+    ["设备甲", "带宽", "10|20"],
+    ["设备甲", "延迟", "20ms"],
+    ["", "丢包", "0%"],
+  ]);
+  assert.match(parsed.content, /R1C1–R1C2、R2C1–R3C1/);
+  assert.match(parsed.content, /Word表格测试[\s\S]*表格 1[\s\S]*表格之后的说明/);
+  const sections = wordSections([table], { limit: 100 });
+  assert.ok(sections.length > 1);
+  assert.ok(sections.every(({ text }) => text.includes("原表行 | 设备字段")));
+  const secondRow = sections.find(({ text }) => text.includes("20ms"));
+  assert.ok(secondRow.text.includes("| 3 | 设备甲 | 延迟 | 20ms |"));
+  assert.ok(secondRow.text.includes("R2C1–R3C1"));
+  assert.ok(sections.some(({ locations }) => locations.includes("表格 1，第 4–4 行")));
+
+  const chunks = markdownWikiChunks(parsed.content.replace("20ms", "慢".repeat(240)), {
+    strategy: "structured", chunkSize: 200, overlap: 0,
+  });
+  const indexedRow = chunks.find((part) => part.includes("慢"));
+  assert.match(indexedRow, /^### 表格 1\n\n\| 原表行/m);
+  assert.ok(indexedRow.includes(`| 3 | 设备甲 | 延迟 | ${"慢".repeat(240)} |`));
+});
+
+test("Markdown sections retain source line numbers, complete rows and fenced code", async () => {
+  const rows = Array.from({ length: 18 }, (_, i) => `| 设备${i} | ${"端口检查".repeat(8)} |`);
+  const code = Array.from({ length: 15 }, (_, i) => `echo index-${i}-${"x".repeat(25)}`);
+  const md = ["## 巡检", "", "| 设备 | 检查项 |", "| --- | --- |",
+    ...rows, "", "~~~~sh", "# 命令注释", "| 只在代码内 |", ...code, "~~~~"].join("\r\n");
+  const parsed = await parseFileIsolated("test.md", Buffer.from(md));
+  assert.equal(parsed.content, md);
+  const options = { strategy: "structured", chunkSize: 240, overlap: 0 };
+  const sections = markdownSections(parsed.markdown, options);
+  const tableParts = sections.filter(({ text }) => text.includes("| 设备 | 检查项 |"));
+  assert.ok(tableParts.length > 1);
+  assert.deepEqual(tableParts.flatMap(({ text }) => text.split("\n").filter((line) => /^\| 设备\d/.test(line))), rows);
+  assert.ok(tableParts.every(({ locations }) => /^第 \d+[–\d]* 行$/.test(locations[0])));
+  assert.deepEqual(tableParts[0].locations, ["第 3–8 行"]);
+  const codeParts = sections.filter(({ text }) => text.includes("~~~~sh"));
+  assert.ok(codeParts.length > 1);
+  assert.ok(codeParts.every(({ text }) => text.endsWith("~~~~")));
+  assert.deepEqual(codeParts.flatMap(({ text }) => text.split("\n").filter((line) => /^echo/.test(line))), code);
+});
+
+test("PDF imports aligned tables and readable pages around blank or image-only pages", async () => {
+  const parsed = await parseFileIsolated("mixed.pdf", pdfFixture(
+    `BT /F1 12 Tf 72 720 Td ${pdfTable} ET`, "", pdfImage, pdfText("Disk usage is high."),
+  ));
+  assert.match(parsed.content, /\[第 1 页\][\s\S]*\| RouterA \| Healthy \|/);
+  assert.match(parsed.content, /\[第 2 页\]\n此页未提取到文字/);
+  assert.match(parsed.content, /\[第 3 页\]\n此页含图像/);
+  assert.match(parsed.content, /\[第 4 页\]\nDisk usage is high/);
+  assert.deepEqual(parsed.pdfPages.map(({ imageOnly }) => imageOnly), [false, false, true, false]);
+  const [table] = markdownSections(parsed.pdfPages[0].text, {
+    strategy: "structured", chunkSize: 2000, overlap: 0,
+  }, "第 1 页");
+  assert.deepEqual(table.locations, ["第 1 页"]);
+  assert.match(table.text, /^## 第 1 页/);
   await assert.rejects(
-    parseFileIsolated("scan.pdf", pdf("")),
+    parseFileIsolated("scan.pdf", pdfFixture(pdfImage)),
     /pdf_requires_ocr/,
   );
 });

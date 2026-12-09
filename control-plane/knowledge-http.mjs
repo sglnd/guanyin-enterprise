@@ -221,6 +221,12 @@ export async function knowledgeHttp(
           200,
           await k.edit(user, id, doc, await bodyJson(req)),
         );
+      if (op === "source-draft" && req.method === "POST")
+        return sendJson(
+          res,
+          200,
+          await k.useSourceDraft(user, id, doc, (await bodyJson(req)).version),
+        );
       if (op === "process" && req.method === "POST") {
         await k.queue(user, id, doc, await bodyJson(req));
         return sendJson(res, 202, { ok: true });

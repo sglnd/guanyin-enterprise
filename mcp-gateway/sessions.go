@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,26 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	maxSessions           = 10000
+	maxSessionBytes       = 64 << 20
+	sessionLifetime       = 365 * 24 * time.Hour
+	sessionIdleTimeout    = 15 * time.Minute
+	sessionSweepInterval  = time.Minute
+	sessionCleanupTimeout = 2 * time.Second
+)
+
+var errSessionCapacity = errors.New("session capacity")
+
+const (
+	logMemoryCapacity = iota
+	logStoreCapacity
+	logUpstreamInitialize
+	logUpstreamCleanup
+	logStoreCleanup
+	sessionLogKinds
 )
 
 // Persist only downstream identity and initialization metadata, never bearer
@@ -33,6 +54,9 @@ type session struct {
 	upstream, protocol string
 	epoch              uint64
 	retryAfter         time.Time
+	lastUsed           time.Time
+	inFlight           int
+	closed             bool
 }
 type sessionStore interface {
 	Put(context.Context, sessionRecord) error
@@ -41,7 +65,7 @@ type sessionStore interface {
 }
 type pgSessions struct{ pool *pgxpool.Pool }
 
-func initSessionStore(ctx context.Context, pool *pgxpool.Pool) (sessionStore, error) {
+func initSessionStore(ctx context.Context, pool *pgxpool.Pool) (*pgSessions, error) {
 	_, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS mcp_gateway_sessions (
  id text PRIMARY KEY, owner text NOT NULL, fingerprint text NOT NULL,
  initialize jsonb NOT NULL, expires_at timestamptz NOT NULL);
@@ -63,11 +87,12 @@ func (s *pgSessions) Put(ctx context.Context, r sessionRecord) error {
 	}
 	var count int
 	var metadataBytes int64
-	if err = tx.QueryRow(ctx, `SELECT count(*),COALESCE(sum(octet_length(initialize::text)),0) FROM mcp_gateway_sessions`).Scan(&count, &metadataBytes); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*),COALESCE(sum(octet_length(initialize::text)),0)
+		+octet_length($1::jsonb::text) FROM mcp_gateway_sessions`, r.Initialize).Scan(&count, &metadataBytes); err != nil {
 		return err
 	}
-	if count >= 10000 || metadataBytes+int64(len(r.Initialize)) > 64<<20 {
-		return errors.New("session capacity")
+	if count >= maxSessions || metadataBytes > maxSessionBytes {
+		return errSessionCapacity
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO mcp_gateway_sessions(id,owner,fingerprint,initialize,expires_at) VALUES($1,$2,$3,$4,$5)`, r.ID, r.Owner, r.Fingerprint, r.Initialize, r.Expires)
 	if err != nil {
@@ -83,6 +108,14 @@ func (s *pgSessions) Delete(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM mcp_gateway_sessions WHERE id=$1`, id)
 	return err
 }
+
+func (s *pgSessions) pruneExpired(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM mcp_gateway_sessions WHERE id IN (
+		SELECT id FROM mcp_gateway_sessions WHERE expires_at <= now()
+		ORDER BY expires_at LIMIT 256 FOR UPDATE SKIP LOCKED)`)
+	return err
+}
+
 func fingerprint(p policy) string {
 	data, _ := json.Marshal([]any{p.URL, p.Headers})
 	return digest(string(data))
@@ -94,8 +127,10 @@ type sessionFailure struct {
 	message string
 }
 
-func (e *sessionFailure) Error() string   { return e.message }
-func newSession(r sessionRecord) *session { return &session{record: r, gate: make(chan struct{}, 1)} }
+func (e *sessionFailure) Error() string { return e.message }
+func newSession(r sessionRecord) *session {
+	return &session{record: r, gate: make(chan struct{}, 1), lastUsed: time.Now()}
+}
 func (s *session) lock(ctx context.Context) error {
 	select {
 	case s.gate <- struct{}{}:
@@ -116,34 +151,78 @@ func (s *session) set(sid, protocol string) {
 	s.upstream, s.protocol = sid, protocol
 	s.epoch++
 }
-func (g *gateway) remember(ctx context.Context, s *session) error {
-	g.createMu.Lock()
-	defer g.createMu.Unlock()
-	g.mu.Lock()
-	metadataBytes := 0
-	for id, entry := range g.sessions {
-		if time.Now().After(entry.record.Expires) {
-			delete(g.sessions, id)
-		} else {
-			metadataBytes += len(entry.record.Initialize)
-		}
+
+func (g *gateway) logSessionEvent(kind int, p policy, event string, status int) {
+	now := time.Now().Unix()
+	previous := g.sessionLogs[kind].Load()
+	if now-previous >= 10 && g.sessionLogs[kind].CompareAndSwap(previous, now) {
+		log.Printf("MCP session event=%s space=%s server=%s status=%d", event, p.Space, p.Server, status)
 	}
-	if len(g.sessions) >= 10000 || metadataBytes+len(s.record.Initialize) > 64<<20 {
+}
+
+func (g *gateway) reserveSession(size int, p policy) error {
+	g.mu.Lock()
+	if len(g.sessions)+g.sessionPending >= maxSessions || g.sessionBytes+size > maxSessionBytes {
 		g.mu.Unlock()
+		g.logSessionEvent(logMemoryCapacity, p, "gateway_cache_capacity", 503)
 		return sessionError(503, "session_capacity")
 	}
+	g.sessionPending++
+	g.sessionBytes += size
 	g.mu.Unlock()
+	return nil
+}
+
+func (g *gateway) releaseReservation(size int) {
+	g.mu.Lock()
+	g.sessionPending--
+	g.sessionBytes -= size
+	g.mu.Unlock()
+}
+
+// A successful registration consumes the memory reservation. On failure the
+// caller releases it and, if the upstream already allocated an ID, rolls it back.
+func (g *gateway) remember(ctx context.Context, s *session, p policy) error {
 	if g.sessionStore != nil {
-		if err := g.sessionStore.Put(ctx, s.record); err != nil {
+		select {
+		case g.sessionWrites <- struct{}{}:
+		case <-ctx.Done():
+			return sessionError(503, "session_store_unavailable")
+		}
+		err := g.sessionStore.Put(ctx, s.record)
+		<-g.sessionWrites
+		if errors.Is(err, errSessionCapacity) {
+			g.logSessionEvent(logStoreCapacity, p, "gateway_store_capacity", 503)
+			return sessionError(503, "session_capacity")
+		}
+		if err != nil {
+			g.logSessionEvent(logStoreCapacity, p, "gateway_store_unavailable", 503)
 			return sessionError(503, "session_store_unavailable")
 		}
 	}
 	g.mu.Lock()
+	g.sessionPending--
 	g.sessions[s.record.ID] = s
 	g.mu.Unlock()
 	return nil
 }
-func (g *gateway) getSession(ctx context.Context, sid, owner string, p policy) (*session, error) {
+
+func (g *gateway) sessionKey(id string) *sync.Mutex {
+	return &g.sessionKeys[sha256.Sum256([]byte(id))[0]]
+}
+
+func (g *gateway) removeCachedSession(s *session) {
+	g.mu.Lock()
+	if g.sessions[s.record.ID] == s {
+		delete(g.sessions, s.record.ID)
+		g.sessionBytes -= len(s.record.Initialize)
+	}
+	g.mu.Unlock()
+}
+
+// The caller holds the ID stripe through lookup and until it either acquires
+// the session for the request or removes it, so a DB read cannot undo DELETE.
+func (g *gateway) getSession(ctx context.Context, sid, owner string, p policy, use bool) (*session, error) {
 	id := owner + "/" + sid
 	g.mu.Lock()
 	s := g.sessions[id]
@@ -157,32 +236,31 @@ func (g *gateway) getSession(ctx context.Context, sid, owner string, p policy) (
 			if record.Owner != owner {
 				return nil, sessionError(404, "unknown_session")
 			}
-			loaded := newSession(record)
-			g.mu.Lock()
-			s = g.sessions[id]
-			if s == nil {
-				s = loaded
+			s = newSession(record)
+			if use && record.Fingerprint == fingerprint(p) {
+				size := len(record.Initialize)
+				if err := g.reserveSession(size, p); err != nil {
+					return nil, err
+				}
+				g.mu.Lock()
+				g.sessionPending--
 				g.sessions[id] = s
+				g.mu.Unlock()
 			}
-			g.mu.Unlock()
 		}
 	}
-	if s == nil && !strings.HasPrefix(sid, "gy1_") && len(sid) <= 128 {
+	if s == nil && use && !strings.HasPrefix(sid, "gy1_") && len(sid) <= 128 {
 		// Upgrade compatibility: treat a pre-gateway ID only as an opaque alias.
 		// NEVER forward it upstream or claim its old session. Create a fresh,
 		// independently initialized connection under the authenticated space/server.
-		// Serialize legacy adoption so parallel first requests do not create duplicates.
-		g.adoptMu.Lock()
-		defer g.adoptMu.Unlock()
-		g.mu.Lock()
-		s = g.sessions[id]
-		g.mu.Unlock()
-		if s == nil {
-			init := json.RawMessage(`{"jsonrpc":"2.0","id":"gateway-recover","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"guanyin-gateway","version":"1"}}}`)
-			s = newSession(sessionRecord{ID: id, Owner: owner, Fingerprint: fingerprint(p), Initialize: init, Expires: time.Now().Add(365 * 24 * time.Hour)})
-			if err := g.remember(ctx, s); err != nil {
-				return nil, err
-			}
+		init := json.RawMessage(`{"jsonrpc":"2.0","id":"gateway-recover","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"guanyin-gateway","version":"1"}}}`)
+		s = newSession(sessionRecord{ID: id, Owner: owner, Fingerprint: fingerprint(p), Initialize: init, Expires: time.Now().Add(sessionLifetime)})
+		if err := g.reserveSession(len(init), p); err != nil {
+			return nil, err
+		}
+		if err := g.remember(ctx, s, p); err != nil {
+			g.releaseReservation(len(init))
+			return nil, err
 		}
 	}
 	if s == nil || s.record.Owner != owner || time.Now().After(s.record.Expires) {
@@ -255,18 +333,85 @@ func handshakeResult(resp *http.Response, id json.RawMessage) ([]byte, string, e
 func jsonResponse(status int, body []byte) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(body))}
 }
+
+type sessionResponseBody struct {
+	io.ReadCloser
+	done func()
+	once sync.Once
+}
+
+func (b *sessionResponseBody) Close() error {
+	defer b.once.Do(b.done)
+	return b.ReadCloser.Close()
+}
+
+func (g *gateway) deleteUpstream(ctx context.Context, p policy, sid, protocol, reason string) {
+	if sid == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, sessionCleanupTimeout)
+	defer cancel()
+	req := &http.Request{Method: http.MethodDelete, Header: http.Header{"Accept": {"application/json, text/event-stream"}}}
+	status := 0
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err := g.upstreamRequest(ctx, req, p, nil, sid, protocol)
+		transient := err != nil && err.Error() == "upstream_unavailable"
+		status = 0
+		if resp != nil {
+			resp.Body.Close()
+			status = resp.StatusCode
+			if status == http.StatusNotFound || status >= 200 && status < 300 {
+				return
+			}
+			transient = status == 502 || status == 503 || status == 504
+		}
+		if !transient || attempt == 1 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	g.logSessionEvent(logUpstreamCleanup, p, "upstream_cleanup_"+reason, status)
+}
+
+func (g *gateway) closeSession(ctx context.Context, s *session) (string, string, error) {
+	if err := s.lock(ctx); err != nil {
+		return "", "", err
+	}
+	defer s.unlock()
+	if g.sessionStore != nil {
+		if err := g.sessionStore.Delete(ctx, s.record.ID); err != nil {
+			return "", "", sessionError(503, "session_store_unavailable")
+		}
+	}
+	s.mu.Lock()
+	s.closed = true
+	upstream, protocol := s.upstream, s.protocol
+	s.mu.Unlock()
+	g.removeCachedSession(s)
+	return upstream, protocol, nil
+}
+
 func (g *gateway) reconnect(ctx context.Context, r *http.Request, p policy, s *session, observed uint64) (err error) {
 	if err := s.lock(ctx); err != nil {
 		return err
 	}
 	defer s.unlock()
-	_, _, epoch := s.current()
+	s.mu.Lock()
+	closed, previous, oldProtocol, epoch := s.closed, s.upstream, s.protocol, s.epoch
+	cooling := time.Now().Before(s.retryAfter)
+	s.mu.Unlock()
+	if closed {
+		return sessionError(404, "unknown_session")
+	}
 	if epoch != observed {
 		return nil
 	}
-	s.mu.Lock()
-	cooling := time.Now().Before(s.retryAfter)
-	s.mu.Unlock()
 	if cooling {
 		return sessionError(502, "session_reconnect_backoff")
 	}
@@ -291,15 +436,23 @@ func (g *gateway) reconnect(ctx context.Context, r *http.Request, p policy, s *s
 	}
 	if resp.StatusCode != 200 {
 		resp.Body.Close()
+		g.logSessionEvent(logUpstreamInitialize, p, "upstream_reinitialize_rejected", resp.StatusCode)
 		return sessionError(502, "session_reinitialize_failed")
 	}
+	upstream := resp.Header.Get("Mcp-Session-Id")
+	protocol := r.Header.Get("MCP-Protocol-Version")
+	defer func() {
+		if err != nil && upstream != previous {
+			g.deleteUpstream(context.WithoutCancel(ctx), p, upstream, protocol, "reconnect_rollback")
+		}
+	}()
 	var msg rpc
 	_ = json.Unmarshal(s.record.Initialize, &msg)
-	_, protocol, err := handshakeResult(resp, msg.ID)
+	_, negotiated, err := handshakeResult(resp, msg.ID)
 	if err != nil {
 		return sessionError(502, "invalid_initialize_response")
 	}
-	upstream := resp.Header.Get("Mcp-Session-Id")
+	protocol = negotiated
 	notify := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	resp, err = g.upstreamRequest(handshakeCtx, initReq, p, notify, upstream, protocol)
 	if err != nil {
@@ -310,6 +463,9 @@ func (g *gateway) reconnect(ctx context.Context, r *http.Request, p policy, s *s
 		return sessionError(502, "session_notification_failed")
 	}
 	s.set(upstream, protocol)
+	if previous != upstream {
+		g.deleteUpstream(context.WithoutCancel(ctx), p, previous, oldProtocol, "replaced")
+	}
 	// Empty IDs denote a stateless upstream; ensureLoaded uses protocol as its marker.
 	return nil
 }
@@ -353,37 +509,70 @@ func rejectedSession(resp *http.Response) bool {
 
 // A stable downstream ID hides upstream replacement. Authorization always ran
 // before this function; possessing an ID never grants access to another space.
-func (g *gateway) forwardSession(ctx context.Context, r *http.Request, p policy, owner string, body []byte, msg rpc) (*http.Response, error) {
+func (g *gateway) forwardSession(ctx context.Context, r *http.Request, p policy, owner string, body []byte, msg rpc) (response *http.Response, failure error) {
 	sid := r.Header.Get("Mcp-Session-Id")
 	if msg.Method == "initialize" {
-		initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		ctx = initCtx
 		if len(body) > 64<<10 {
 			return nil, sessionError(413, "initialize_too_large")
 		}
-		resp, err := g.upstreamRequest(ctx, r, p, body, "", "")
+		if err := g.reserveSession(len(body), p); err != nil {
+			return nil, err
+		}
+		registered, streaming, published := false, false, false
+		initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer func() {
+			if !registered {
+				g.releaseReservation(len(body))
+			}
+			if !streaming {
+				cancel()
+			}
+		}()
+		resp, err := g.upstreamRequest(initCtx, r, p, body, "", "")
 		if err != nil {
 			return nil, err
 		}
 		if resp.StatusCode != 200 {
+			g.logSessionEvent(logUpstreamInitialize, p, "upstream_initialize_rejected", resp.StatusCode)
+			resp.Header.Del("Mcp-Session-Id")
+			resp.Body = &sessionResponseBody{ReadCloser: resp.Body, done: cancel}
+			streaming = true
 			return resp, nil
 		}
-		data, protocol, err := handshakeResult(resp, msg.ID)
+		upstream := resp.Header.Get("Mcp-Session-Id")
+		protocol := r.Header.Get("MCP-Protocol-Version")
+		defer func() {
+			if !published {
+				g.deleteUpstream(context.WithoutCancel(ctx), p, upstream, protocol, "initialize_rollback")
+			}
+		}()
+		data, negotiated, err := handshakeResult(resp, msg.ID)
 		if err != nil {
 			return nil, sessionError(502, "invalid_initialize_response")
 		}
+		protocol = negotiated
 		var random [32]byte
 		if _, err = rand.Read(random[:]); err != nil {
 			return nil, err
 		}
 		id := "gy1_" + base64.RawURLEncoding.EncodeToString(random[:])
-		record := sessionRecord{ID: owner + "/" + id, Owner: owner, Fingerprint: fingerprint(p), Initialize: append([]byte(nil), body...), Expires: time.Now().Add(365 * 24 * time.Hour)}
+		record := sessionRecord{ID: owner + "/" + id, Owner: owner, Fingerprint: fingerprint(p), Initialize: append([]byte(nil), body...), Expires: time.Now().Add(sessionLifetime)}
 		s := newSession(record)
-		s.set(resp.Header.Get("Mcp-Session-Id"), protocol)
-		if err = g.remember(ctx, s); err != nil {
+		s.set(upstream, protocol)
+		if err := g.remember(initCtx, s, p); err != nil {
 			return nil, err
 		}
+		registered = true
+		if err := initCtx.Err(); err != nil {
+			discardCtx, discard := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+			if _, _, cleanupErr := g.closeSession(discardCtx, s); cleanupErr != nil {
+				g.removeCachedSession(s)
+				g.logSessionEvent(logStoreCapacity, p, "gateway_store_rollback_failed", 503)
+			}
+			discard()
+			return nil, sessionError(503, "session_store_unavailable")
+		}
+		published = true
 		out := jsonResponse(200, data)
 		out.Header.Set("Mcp-Session-Id", id)
 		return out, nil
@@ -398,31 +587,40 @@ func (g *gateway) forwardSession(ctx context.Context, r *http.Request, p policy,
 		}
 		return resp, err
 	}
-	s, err := g.getSession(ctx, sid, owner, p)
+	lock := g.sessionKey(owner + "/" + sid)
+	lock.Lock()
+	s, err := g.getSession(ctx, sid, owner, p, r.Method != http.MethodDelete)
 	if err != nil {
+		lock.Unlock()
 		return nil, err
 	}
-	upstream, protocol, epoch := s.current()
-	if r.Method == "DELETE" {
-		// Deleting a downstream identity must not depend on upstream health.
-		if g.sessionStore != nil {
-			if err = g.sessionStore.Delete(ctx, s.record.ID); err != nil {
-				return nil, sessionError(503, "session_store_unavailable")
-			}
+	if r.Method == http.MethodDelete {
+		upstream, protocol, err := g.closeSession(ctx, s)
+		lock.Unlock()
+		if err != nil {
+			return nil, err
 		}
-		g.mu.Lock()
-		delete(g.sessions, s.record.ID)
-		g.mu.Unlock()
-		if upstream != "" {
-			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, e := g.upstreamRequest(cleanupCtx, r, p, body, upstream, protocol)
-			if e == nil {
-				resp.Body.Close()
-			}
-			cancel()
-		}
+		g.deleteUpstream(context.WithoutCancel(ctx), p, upstream, protocol, "delete")
 		return jsonResponse(204, nil), nil
 	}
+	s.mu.Lock()
+	s.inFlight++
+	upstream, protocol, epoch := s.upstream, s.protocol, s.epoch
+	s.mu.Unlock()
+	lock.Unlock()
+	finish := func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.lastUsed = time.Now()
+		s.mu.Unlock()
+	}
+	defer func() {
+		if response == nil {
+			finish()
+		} else {
+			response.Body = &sessionResponseBody{ReadCloser: response.Body, done: finish}
+		}
+	}()
 	if protocol == "" {
 		if err = g.reconnect(ctx, r, p, s, epoch); err != nil {
 			return nil, err

@@ -157,9 +157,11 @@ export function knowledgeModels(providerFor) {
       const route = await resolve(cfg, "chat");
       const attempts = [];
       const policy = generationPolicy(cfg);
-      const references = options.spreadsheet
-        ? "；保留表首字段与合并组的对应关系，不要推断空白值或输出引用编号"
-        : "、quotes（1～5段原文逐字引用，每段不超过200字）";
+      const references = options.structuredSource
+        ? "；保留小节层级、代码块以及表头、数据行和合并项的对应关系。空白单元格保持未知，来源范围由系统生成"
+        : options.spreadsheet
+          ? "；保留表首字段与合并组的对应关系，不要推断空白值或输出引用编号"
+          : "、quotes（1～5段原文逐字引用，每段不超过200字）";
       const deadline = performance.now() + requestTimeout;
       let budget = Math.min(policy.draftMaxTokens, route.maxOutput);
       for (let attempt = 0; attempt < 2; attempt++) {

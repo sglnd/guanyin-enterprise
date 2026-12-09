@@ -1,5 +1,7 @@
 import { spreadsheetSections } from "./knowledge-spreadsheet.mjs";
-import { knowledgeFileLimitMb } from "./public/app-knowledge-limits.js";
+import { wordSections } from "./knowledge-word.mjs";
+import { markdownSections, markdownWikiChunks, packSections } from "./knowledge-markdown.mjs";
+import { knowledgeFileLimitMb, supportsStructuredImport } from "./public/app-knowledge-limits.js";
 import {
   initializeVectors,
   ensureVectorIndex,
@@ -11,6 +13,7 @@ import {
   splitContent,
   metadataFields,
   generationPolicy,
+  MAX_WIKI_CHARACTERS,
 } from "./knowledge-processing.mjs";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, writeFile, readFile, rm } from "node:fs/promises";
@@ -640,9 +643,9 @@ export class Knowledge {
     if (
       typeof input.content !== "string" ||
       !input.content.trim() ||
-      input.content.length > 30000
+      input.content.length > MAX_WIKI_CHARACTERS
     )
-      fail(400, "Wiki 内容须为 1～30000 字");
+      fail(400, `Wiki 内容须为 1～${MAX_WIKI_CHARACTERS} 字`);
     let metadata = null;
     if (input.summary !== undefined || input.keywords !== undefined) {
       try {
@@ -679,6 +682,30 @@ export class Knowledge {
       lib,
       id,
     );
+  }
+  async useSourceDraft(user, lib, id, version) {
+    if (!Number.isInteger(version) || version < 1) fail(400, "原文版本无效");
+    return this.tx(async (c) => {
+      await this.library(user, lib, true, c);
+      const { rows } = await c.query(
+        `UPDATE knowledge_versions v
+            SET state='review',phase='review',draft=v.source,quotes='[]',
+                summary=NULL,keywords='[]',error=NULL,lease=NULL,locked_at=NULL,
+                draft_checkpoint=NULL,edit_revision=v.edit_revision+1,
+                model_info=(v.model_info - 'draftProgress')||'{"manualSourceDraft":true}'::jsonb
+           FROM knowledge_documents d JOIN knowledge_libraries k ON k.id=d.library_id
+          WHERE d.id=v.document_id AND d.id=$1 AND d.library_id=$2
+            AND NOT d.deleted AND NOT k.deleted AND d.current_version=v.version AND v.version=$3
+            AND v.state='failed' AND v.stage='parse' AND v.phase='drafting'
+            AND v.source IS NOT NULL
+            AND (v.model_info @> '{"structuredSource":true}' OR v.model_info @> '{"wordSource":true}')
+          RETURNING v.edit_revision`,
+        [id, lib, version],
+      );
+      if (!rows.length) fail(409, "当前版本没有可转为草稿的结构化原文，请刷新");
+      await this.audit(c, user.id, "source_draft", lib, id);
+      return rows[0];
+    });
   }
   async remove(user, lib, id) {
     await this.library(user, lib, true);
@@ -777,26 +804,33 @@ export class Knowledge {
     );
     return { results };
   }
-  async draftDocument(job, cfg, source, options, sheets) {
+  async draftDocument(job, cfg, source, options, { sheets, wordBlocks, pdfPages, markdown }) {
     const spreadsheet = Boolean(sheets);
-    const sections = spreadsheet
-      ? spreadsheetSections(sheets)
-      : splitContent(source, {
-          strategy: "structured",
-          chunkSize: 2000,
-          overlap: 0,
-          cleanText: options.cleanText,
-        }).filter((text) => text.trim()).map((text) => ({ text }));
+    const structuredSource = Boolean(wordBlocks || pdfPages || markdown);
+    const structured = spreadsheet || structuredSource;
+    const draftOptions = { strategy: "structured", chunkSize: 2000, overlap: 0, cleanText: options.cleanText ?? false };
+    const ocrPages = pdfPages?.filter((p) => p.imageOnly).map((p) => p.number) || [];
+    let sections;
+    if (spreadsheet) sections = spreadsheetSections(sheets);
+    else if (wordBlocks) sections = wordSections(wordBlocks, options);
+    else if (pdfPages) sections = packSections(
+      pdfPages.filter((p) => p.text.trim()).flatMap(({ number, text }) =>
+        markdownSections(text, draftOptions, `第 ${number} 页`)),
+      draftOptions.chunkSize,
+    );
+    else if (markdown) sections = packSections(markdownSections(markdown, draftOptions), draftOptions.chunkSize);
+    else sections = splitContent(source, draftOptions)
+      .filter((text) => text.trim()).map((text) => ({ text }));
     const total = sections.length;
     if (!total) fail(422, "未提取到可整理的正文");
     const sourceFooters = sections.map(({ locations }) =>
       locations ? `\n\n来源范围：${locations.join("；")}` : "",
     );
     const footerSize = sourceFooters.reduce((size, footer) => size + footer.length, 0);
-    const maxCharacters = Math.floor((30000 - footerSize) / total) - 2;
-    if (maxCharacters < 1) fail(413, "表格来源信息过长，请按工作表拆分后重试");
+    const maxCharacters = Math.floor((MAX_WIKI_CHARACTERS - footerSize) / total) - 2;
+    if (maxCharacters < 1) fail(413, "表格来源信息过长，请拆分原文件后重试");
     const generationKey = createHash("sha256")
-      .update(JSON.stringify([1, cfg.chatProvider, cfg.chatModel, options.generateMetadata, spreadsheet ? sections : sections.map(({ text }) => text)]))
+      .update(JSON.stringify([1, cfg.chatProvider, cfg.chatModel, options.generateMetadata, structured ? sections : sections.map(({ text }) => text)]))
       .digest("hex");
     const completed =
       job.draft_checkpoint?.generationKey === generationKey
@@ -806,7 +840,8 @@ export class Knowledge {
     const saveProgress = async () => {
       const { rowCount } = await this.pool.query(
         `UPDATE knowledge_versions v SET phase='drafting', source=$6, draft_checkpoint=$4,
-                model_info=COALESCE(v.model_info,'{}'::jsonb)||jsonb_build_object('draftProgress',$5::jsonb)
+                model_info=COALESCE(v.model_info,'{}'::jsonb)||jsonb_build_object(
+                  'draftProgress',$5::jsonb,'structuredSource',$7::boolean,'ocrPages',$8::jsonb)
          FROM knowledge_documents d JOIN knowledge_libraries k ON k.id=d.library_id
          WHERE v.document_id=$1 AND v.version=$2 AND v.lease=$3 AND v.state='running'
            AND d.id=v.document_id AND d.current_version=v.version AND NOT d.deleted AND NOT k.deleted`,
@@ -817,6 +852,8 @@ export class Knowledge {
           JSON.stringify({ generationKey, completed }),
           JSON.stringify({ completed: completed.length, total }),
           source,
+          structuredSource,
+          JSON.stringify(ocrPages),
         ],
       );
       return rowCount > 0;
@@ -829,17 +866,18 @@ export class Knowledge {
         const out = await this.models.draft(cfg, section, {
           ...options,
           spreadsheet,
-          section: total > 1 || spreadsheet ? { index: i + 1, total, maxCharacters } : undefined,
+          structuredSource,
+          section: total > 1 || structured ? { index: i + 1, total, maxCharacters } : undefined,
         });
         sectionAttempts = out._diagnostics?.attempts || [];
         if (
           typeof out.content !== "string" ||
           !out.content.trim() ||
-          out.content.length > (total > 1 || spreadsheet ? maxCharacters : 30000)
+          out.content.length > (total > 1 || structured ? maxCharacters : MAX_WIKI_CHARACTERS)
         )
           fail(502, "模型生成的 Wiki 正文为空、格式无效或超过长度上限");
-        const quotes = spreadsheet ? [] : out.quotes;
-        if (!spreadsheet) {
+        const quotes = structured ? [] : out.quotes;
+        if (!structured) {
           if (!Array.isArray(quotes) || !quotes.length || quotes.length > 5)
             fail(502, "模型须返回 1～5 条原文引用");
           if (quotes.some((quote) =>
@@ -908,6 +946,7 @@ export class Knowledge {
       keywords: options.generateMetadata ? takeDistinct("keywords", 10) : [],
       draftDiagnostics: { attempts },
       draftProgress: { completed: total, total },
+      ocrPages,
     };
   }
   async tick() {
@@ -940,6 +979,9 @@ export class Knowledge {
       heartbeat.unref();
       let draftDiagnostics = job.model_info?.draftDiagnostics || null;
       let draftProgress = job.model_info?.draftProgress || null;
+      let structuredSource = job.model_info?.structuredSource === true || job.model_info?.wordSource === true;
+      let ocrPages = job.model_info?.ocrPages || [];
+      const structuredImport = supportsStructuredImport(job.filename);
       try {
         const cfg = await this.settings();
         const options = savedOptions(job.processing_options);
@@ -956,23 +998,30 @@ export class Knowledge {
           quotes = job.quotes,
           embeddings = [];
         if (job.stage === "parse") {
-          let sheets;
-          if (source === null || /\.xlsx$/i.test(job.filename)) {
+          let parsed = {};
+          if (source === null || structuredImport || /\.xlsx$/i.test(job.filename)) {
             await progress("parsing");
             const { parseFileIsolated } = await import("./knowledge-isolated.mjs");
-            const parsed = await parseFileIsolated(
-              job.filename,
-              await readFile(join(this.root, job.file_key)),
-            );
-            ({ content: source, sheets } = parsed);
+            parsed = await parseFileIsolated(job.filename, await readFile(join(this.root, job.file_key)))
+              .catch((error) => {
+                if (error.message === "word_table_too_large")
+                  fail(413, "Word 表格结构超出处理上限，请拆分原文件后重试");
+                if (error.message === "extracted_text_too_long" && structuredImport)
+                  fail(413, `结构化原文超过 ${MAX_WIKI_CHARACTERS} 字符，请拆分原文件后重试`);
+                if (error.message === "pdf_requires_ocr")
+                  fail(422, "PDF 未提取到文字，请先进行 OCR 或上传可复制文字的 PDF");
+                throw error;
+              });
+            source = parsed.content;
           }
-          const result = await this.draftDocument(job, cfg, source, options, sheets);
+          structuredSource = Boolean(parsed.wordBlocks || parsed.pdfPages || parsed.markdown);
+          const result = await this.draftDocument(job, cfg, source, options, parsed);
           if (!result) return;
-          ({ draft, quotes, summary, keywords, draftDiagnostics, draftProgress } =
+          ({ draft, quotes, summary, keywords, draftDiagnostics, draftProgress, ocrPages } =
             result);
         } else {
           await progress("indexing");
-          publishParts = chunks(draft, options);
+          publishParts = structuredImport ? markdownWikiChunks(draft, options) : chunks(draft, options);
           for (const part of publishParts)
             embeddings.push(vector(await this.models.embed(cfg, part)));
           if (embeddings.some((v) => v.length !== embeddings[0].length))
@@ -1025,6 +1074,9 @@ export class Knowledge {
                 ruleVersion: 2,
                 draftDiagnostics,
                 draftProgress,
+                structuredSource,
+                ocrPages,
+                ...(job.model_info?.manualSourceDraft && { manualSourceDraft: true }),
                 processingOptions: options,
                 embeddingDimensions: embeddings[0]?.length || null,
               }),

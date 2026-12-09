@@ -1,4 +1,6 @@
-import { KNOWLEDGE_FILE_LIMIT_MB, KNOWLEDGE_XLSX_LIMIT_MB } from "./app-knowledge-limits.js";
+import {
+  KNOWLEDGE_FILE_LIMIT_MB, KNOWLEDGE_XLSX_LIMIT_MB, supportsStructuredImport,
+} from "./app-knowledge-limits.js";
 import {
   validateUploadFile,
   uploadKnowledgeFile,
@@ -24,8 +26,7 @@ export function wikiPreview(content) {
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   const lines = String(content || "尚未生成 Wiki").split("\n"),
     out = [];
-  let code = false,
-    fence = "";
+  let fence = "";
   const cells = (line) =>
     line
       .trim()
@@ -35,22 +36,27 @@ export function wikiPreview(content) {
       .map((cell) => cell.trim().replace(/\\\|/g, "|"));
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i],
-      marker = /^\s*(```|~~~)/.exec(line);
-    if (marker && (!code || marker[1] === fence)) {
-      code = !code;
+      marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker && !fence) {
       fence = marker[1];
-      out.push(code ? "<pre><code>" : "</code></pre>");
+      out.push("<pre><code>");
       continue;
     }
-    if (code) {
+    if (fence) {
+      if (marker?.[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = "";
+        out.push("</code></pre>");
+        continue;
+      }
       out.push(escape(line) + "\n");
       continue;
     }
     const separator = lines[i + 1];
     if (
       line.includes("|") &&
-      separator &&
-      /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(separator)
+      separator?.includes("|") &&
+      /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(separator) &&
+      cells(line).length === cells(separator).length
     ) {
       const headers = cells(line),
         rows = [];
@@ -76,7 +82,7 @@ export function wikiPreview(content) {
       out.push(`<blockquote>${inline(line.replace(/^>\s?/, ""))}</blockquote>`);
     else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
   }
-  return out.join("") + (code ? "</code></pre>" : "");
+  return out.join("") + (fence ? "</code></pre>" : "");
 }
 
 // Menus keep keyboard/touch support and also dismiss when the pointer leaves.
@@ -750,6 +756,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
     const alive = () => !disposed && p.open && epoch === sessionEpoch;
     const pending = () =>
       entries.filter((e) => ["pending", "failed"].includes(e.state));
+    const canUpload = (entry) => modelOkay || supportsStructuredImport(entry.file.name);
     const phaseText = (d) => {
       if (d.state === "failed")
         return `${{ parsing: "解析", drafting: "Wiki 整理", indexing: "索引生成" }[d.phase] || "后台处理"}失败：${d.error || "请重试"}`;
@@ -802,7 +809,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
         : "未选择文件";
       p.querySelector("#kb-clear-queue").disabled = active || !entries.length;
       p.querySelector("#kb-start-upload").disabled =
-        active || !modelOkay || !pending().length;
+        active || !pending().some(canUpload);
       p.querySelector("#kb-start-upload").textContent = active
         ? "正在上传…"
         : entries.some((e) => e.state === "failed")
@@ -924,12 +931,13 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
             ? "模型已配置 · 连接待检测"
             : "模型配置或连接不可用";
         p.querySelector("#kb-model-check-note").textContent =
-          `整理：${result.chat?.message || "未配置"}；向量：${result.embedding?.message || "未配置"}${result.checkedAt ? " · 检测于 " + time(result.checkedAt) : "。连接检测会产生少量模型调用。"}`;
+          `整理：${result.chat?.message || "未配置"}；向量：${result.embedding?.message || "未配置"}${result.checkedAt ? " · 检测于 " + time(result.checkedAt) : "。连接检测会产生少量模型调用。"}${modelOkay ? "" : " Word、Markdown 和 PDF 仍可上传，整理失败后可人工审核。"}`;
       } catch (error) {
         if (!alive()) return;
         modelOkay = false;
         p.querySelector("#kb-model-health").textContent = "无法确认模型状态";
-        p.querySelector("#kb-model-check-note").textContent = error.message;
+        p.querySelector("#kb-model-check-note").textContent =
+          error.message + "。Word、Markdown 和 PDF 仍可上传，整理失败后可人工审核。";
       } finally {
         if (alive()) {
           button.disabled = false;
@@ -970,8 +978,8 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
       }
     }
     async function start(chosen = pending()) {
+      chosen = chosen.filter(canUpload);
       if (active || !chosen.length) return;
-      if (!modelOkay) throw Error("请先确认知识模型配置可用");
       const cfg = options();
       active = true;
       uploading = true;
@@ -1037,7 +1045,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
         if (alive()) {
           renderQueue();
           p.querySelector("#kb-upload-status").textContent =
-            `已保存 ${entries.filter((e) => e.state === "saved").length} 个文件；上传失败可逐项重试，后台处理完成后仍需审核发布。`;
+            `已保存 ${entries.filter((e) => e.state === "saved").length} 个文件；后台处理完成后仍需审核发布。${pending().some((e) => !canUpload(e)) ? " 队列中的其他格式需在模型恢复后提交。" : ""}`;
           schedulePoll();
         }
       }
@@ -1102,10 +1110,14 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
   }
   function docForm(d) {
     const editable = detail.library.maintain && d.state === "review",
-      hasMetadata = Boolean(
+      hasMetadata = !d.model_info?.manualSourceDraft && Boolean(
         d.summary || d.processing_options?.generateMetadata,
       ),
+      hasSource = detail.library.maintain && (d.model_info?.structuredSource || d.model_info?.wordSource),
+      canUseSource = hasSource && d.state === "failed" &&
+        d.stage === "parse" && d.phase === "drafting",
       libraryId = selected;
+    const ocrPages = d.model_info?.ocrPages || [];
     let tags = [...(d.keywords || [])],
       busy = false;
     const opts = d.processing_options?.strategy
@@ -1117,9 +1129,12 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
       <div class="kb-review-columns"><main class="kb-review-main"><form id="kb-review-form"><div class="kb-review-editor-heading"><div><h3>${editable ? "修订 Wiki 内容" : "查看 Wiki 内容"}</h3><p>${editable ? "请结合完整原文，核对摘要、关键词及正文后发布。" : "当前为只读版本，可下载原文核对整理内容。"}</p></div>${editable ? '<button type="button" class="secondary" id="kb-preview-toggle">预览最终视图</button>' : ""}</div>
       <section class="kb-review-summary"><div class="kb-field-heading"><label for="kb-review-summary-text">文档摘要 <small>summary</small></label><span id="kb-summary-count">${(d.summary || "").length} 字</span></div>${hasMetadata ? `<textarea id="kb-review-summary-text" name="summary" rows="4" maxlength="500" ${editable ? "" : "readonly"}>${html(d.summary || "")}</textarea>` : '<p class="kb-no-metadata">此版本未生成摘要，正文和原文可正常查阅。</p>'}</section>
       <section class="kb-review-tags"><div class="kb-field-heading"><label for="kb-tag-input">关键词与知识标签 <small>keywords</small></label><span id="kb-tag-count"></span></div>${hasMetadata ? '<input type="hidden" name="keywords">' : ""}<div class="kb-tag-editor"><div id="kb-tag-chips"></div>${hasMetadata && editable ? '<input id="kb-tag-input" maxlength="30" placeholder="输入标签后按 Enter 添加" aria-label="新增关键词"><button type="button" class="kb-text-button" id="kb-add-tag">＋ 添加标签</button>' : ""}</div><p id="kb-tag-error" class="kb-error" role="status"></p><small>用于资料筛选与知识检索辅助，请与 Wiki 一同核对。</small></section>
-      <section class="kb-review-wiki"><div class="kb-field-heading"><label for="kb-wiki-content">Wiki 结构化正文 <small>MARKDOWN</small></label></div><div id="kb-wiki-preview" class="kb-wiki ${editable ? "hidden" : ""}">${wikiPreview(d.draft)}</div><textarea id="kb-wiki-content" name="content" class="${editable ? "" : "hidden"}" rows="24" ${editable ? "" : "readonly"}>${html(d.draft || "尚未生成 Wiki，处理完成后可在此查看。")}</textarea></section></form></main>
+      <section class="kb-review-wiki"><div class="kb-field-heading"><label for="kb-wiki-content">Wiki 结构化正文 <small>MARKDOWN</small></label></div><div id="kb-wiki-preview" class="kb-wiki ${editable ? "hidden" : ""}">${wikiPreview(d.draft)}</div><textarea id="kb-wiki-content" name="content" class="${editable ? "" : "hidden"}" rows="24" ${editable ? "" : "readonly"}>${html(d.draft || "尚未生成 Wiki，处理完成后可在此查看。")}</textarea></section></form>
+      ${ocrPages.length ? `<p class="kb-error">PDF 第 ${html(ocrPages.join("、"))} 页未提取到文字，可能需要 OCR。</p>` : ""}
+      ${hasSource ? '<details id="kb-structured-source" class="kb-review-info-card"><summary>预览结构化原文</summary><div class="kb-wiki"></div></details>' : ""}</main>
       <aside class="kb-review-aside"><section class="kb-review-info-card"><h3>${icon("layers")} 生成记录与排错</h3><dl><dt>切分策略</dt><dd>${opts ? `${opts.strategy === "structured" ? "标题与段落" : "固定长度"} · ${opts.chunkSize} 字符 · 重叠 ${opts.overlap}` : "历史版本默认切分"}</dd><dt>生成模型</dt><dd>${html(d.model_info?.chatModel || "未记录")}</dd>${draftProgressText(d) ? `<dt>分段进度</dt><dd>${html(draftProgressText(d))}</dd>` : ""}<dt>最近更新</dt><dd>${html(time(d.updated_at))}</dd></dl>${detail.library.maintain && attempts.length ? `<details class="kb-generation-diagnostics"><summary>${attempts.length} 次生成记录</summary>${attempts.map((a, i) => `<p>第 ${i + 1} 次${a.section ? " · 第 " + html(a.section) + " 段" : ""} · 预算 ${html(a.maxOutputTokens)} token<br>结束原因：${html(a.finishReason)}${a.problem ? " / " + html(a.problem) : ""}<br>生成用量：${html(a.completionTokens ?? "未返回")} · 推理用量：${html(a.reasoningTokens ?? "未返回")}</p>`).join("")}<small>length 为输出截断，可由管理员调整模型设置后重试。</small></details>` : ""}</section>
       <section class="kb-review-info-card kb-source-download"><div><h3>原文下载</h3><p>核对整理结果，再发布供空间使用。</p></div><a class="secondary" href="/api/knowledge/${libraryId}/documents/${d.id}/source?version=${d.current_version}">↓ 下载原文 v${d.current_version}</a>${d.published_version && d.published_version !== d.current_version ? `<a href="/api/knowledge/${libraryId}/documents/${d.id}/source?version=${d.published_version}">下载检索版本 v${d.published_version}</a>` : ""}</section>
+      ${canUseSource ? '<section class="kb-review-info-card"><h3>人工整理</h3><p>可将结构化原文转为待审核草稿。</p><button type="button" class="secondary" id="kb-use-structured-source">使用原文作为草稿</button></section>' : ""}
       </aside></div>
       <footer class="kb-review-footer"><div><span class="kb-review-dot"></span><span id="kb-save-state" role="status">${editable ? "尚未修改" : "当前版本只读"}</span></div><div class="dialog-actions">${editable ? '<button type="submit" form="kb-review-form" name="save" class="secondary">保存为草稿</button><button type="submit" form="kb-review-form" name="publish" class="primary">✓ 审核通过并发布 Wiki</button>' : '<button type="button" id="kb-review-done" class="secondary">完成</button>'}</div></footer></div>`,
       true,
@@ -1205,6 +1220,40 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
     p.addEventListener("cancel", (e) => {
       if (busy) e.preventDefault();
     });
+    const sourcePanel = p.querySelector("#kb-structured-source");
+    if (sourcePanel) {
+      sourcePanel.ontoggle = async () => {
+        if (!sourcePanel.open || sourcePanel.dataset.loadState) return;
+        const preview = sourcePanel.querySelector(".kb-wiki");
+        sourcePanel.dataset.loadState = "loading";
+        preview.textContent = "正在读取原文…";
+        try {
+          const { content } = await api(
+            `/${libraryId}/documents/${d.id}/source-text?version=${d.current_version}`,
+          );
+          preview.innerHTML = wikiPreview(content);
+          sourcePanel.dataset.loadState = "loaded";
+        } catch (error) {
+          preview.textContent = error.message;
+          delete sourcePanel.dataset.loadState;
+        }
+      };
+    }
+    const useSource = p.querySelector("#kb-use-structured-source");
+    if (useSource) {
+      useSource.onclick = () => void run(async () => {
+        useSource.disabled = true;
+        try {
+          await api(`/${libraryId}/documents/${d.id}/source-draft`, "POST", {
+            version: d.current_version,
+          });
+          toast("已转为待审核草稿");
+          p.close();
+        } finally {
+          useSource.disabled = false;
+        }
+      });
+    }
     if (!editable) {
       p.querySelector("#kb-review-done").onclick = () => p.close();
       return;

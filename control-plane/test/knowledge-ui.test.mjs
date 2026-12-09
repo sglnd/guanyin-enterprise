@@ -20,5 +20,7 @@ test("Wiki tables and code stay escaped", () => {
   assert.match(out, /<td>a\|b<\/td>/);
   assert(!/<(?:img|script)\b/.test(out));
   assert.match(out, /<pre><code>&lt;script&gt;\n<\/code><\/pre>/);
-
+  const nestedFence = wikiPreview(["````md", "```", "# Still code", "````", "| One |", "| --- |", "| Value |"].join("\n"));
+  assert.match(nestedFence, /# Still code\n<\/code><\/pre>/);
+  assert.match(nestedFence, /<th>One<\/th>/);
 });

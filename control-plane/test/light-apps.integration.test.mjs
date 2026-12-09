@@ -15,17 +15,21 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
   const owner = { id: randomUUID(), tenantId, role: 'member', enabled: true }
   const reader = { id: randomUUID(), tenantId, role: 'member', enabled: true }
   const outsider = { id: randomUUID(), tenantId, role: 'member', enabled: true }
+  const developer = { id: randomUUID(), tenantId, role: 'member', enabled: true }
+  const operator = { id: randomUUID(), tenantId, role: 'member', enabled: true }
   const admin = { id: randomUUID(), tenantId, role: 'platform_admin', enabled: true }
   const space = { id: randomUUID(), name: '开发空间', tenantId, version: '0.2.1-test', status: 'stopped' }
   const source = { id: randomUUID(), name: '材料数据', tenantId, status: 'running' }
   const serverId = randomUUID()
   const tools = ['read']
   const calls = []
+  const members = new Map([[owner.id, 'owner'], [operator.id, 'operator'], [developer.id, 'member']])
   const platform = {
     listAllInstances: async () => [space, source],
     listInstances: async user => user.id === owner.id ? [space] : [],
     instanceById: async id => [space, source].find(instance => instance.id === id),
-    instanceOwnedByUser: async (id, user) => id === space.id && user === owner.id && { ...space, accessRole: 'owner' },
+    instanceOwnedByUser: async (id, user) => id === space.id && members.has(user) &&
+      { ...space, accessRole: members.get(user) },
     userById: async id => [owner, reader, outsider, admin].find(user => user.id === id),
     listSpaceMcpBindings: async () => [{ id: serverId, enabled: true, allowedTools: tools }],
   }
@@ -40,16 +44,19 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
       await db.query('INSERT INTO instances(id,name,tenant_id,status) VALUES($1,$2,$3,$4)',
         [instance.id, instance.name, instance.tenantId, instance.status])
     }
-    for (const user of [owner,reader,outsider,admin]) {
+    for (const user of [owner,reader,outsider,developer,operator,admin]) {
       await db.query('INSERT INTO users VALUES($1,$2,$2)', [user.id,user.id])
     }
-    await db.query("INSERT INTO instance_members VALUES($1,$2,'owner')", [space.id,owner.id])
+    for (const [userId, role] of members) {
+      await db.query('INSERT INTO instance_members VALUES($1,$2,$3)', [space.id,userId,role])
+    }
     const apps = new LightAppStore(db)
     await apps.init()
     const http = lightAppsHttp({
       apps, platform, bodyJson: async req => req.body,
       sendJson: (_, status, data) => ({ status, ...data }),
       targets: async () => ({}),
+      startDevelopment: async ({ requirement }) => requirement === '预热会话' ? { starting: true } : null,
       invoke: async (_, from, input) => { calls.push(from.id); return [input.product] },
     })
     const headers = { 'x-guanyin-app-request': '1', origin: 'https://portal.example', host: 'portal.example' }
@@ -60,6 +67,9 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
     const created = await request(owner,'POST','',{ instanceId: space.id, name: '材料清单查询' })
     assert.equal(created.status, 201)
     const path = '/' + created.id
+    assert.deepEqual(await request(owner, 'POST', path + '/development', { requirement: '预热会话' }),
+      { status: 202, starting: true })
+    assert.equal((await request(outsider, 'POST', path + '/development', { requirement: '预热会话' })).status, 404)
     let sessionId
     await assert.rejects(apps.develop(created.id,owner.id,'添加材料筛选',async (state, markCreated) => {
       sessionId = state.sessionId
@@ -183,6 +193,46 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
     assert.deepEqual(result.skills,[{name:'示例'}])
     assert.deepEqual(lightAppSkillCatalog({skills:[{name:'示例',path:'/internal/path',description:'内部说明'}]},
       {publicLink:false}).skills,[{name:'示例',description:'内部说明'}])
+
+    // A lost session is replaced under the existing lock, using the original requirement.
+    const replaced = await apps.develop(created.id, owner.id, '', async (state, markCreated) => {
+      assert.notEqual(state.sessionId, sessionId)
+      assert.equal(state.created, false)
+      assert.equal(state.requirement, '添加材料筛选')
+      await markCreated()
+    }, async id => { assert.equal(id, sessionId); return false })
+    assert.deepEqual(await apps.development(created.id, owner.id), {sessionId: replaced, seeded: true})
+
+    const personal = await request(developer, 'POST', '', { instanceId: space.id, name: '成员创建的草稿' })
+    assert.equal(personal.status, 201)
+    const personalPath = '/' + personal.id
+    assert.equal((await request(developer, 'GET', personalPath)).canDelete, false)
+    assert.equal((await request(developer, 'DELETE', personalPath, { revision: 1 })).status, 403)
+    assert.equal((await request(developer, 'DELETE', '/' + draftOnly.id, { revision: 1 })).status, 403)
+    const operatorView = await request(operator, 'GET', personalPath)
+    assert.equal(operatorView.canPublish, true)
+    assert.equal(operatorView.canDelete, false)
+    assert.equal((await request(operator, 'DELETE', personalPath, { revision: 1 })).status, 403)
+    assert.equal(await apps.remove(personal.id, 1, operator.id, false), false)
+    assert.equal((await request(admin, 'GET', personalPath)).canDelete, true)
+    assert.equal((await request(admin, 'DELETE', personalPath, { revision: 2 })).status, 409)
+    assert.equal((await request(admin, 'DELETE', personalPath, { revision: 1 })).status, 200)
+    assert.equal((await request(developer, 'GET', personalPath)).status, 404)
+    assert.ok(!(await apps.forSpace(space.id)).some(app => app.id === personal.id))
+
+    const active = await request(owner, 'GET', autoPath)
+    assert.equal(active.online, true)
+    assert.equal(active.canDelete, true)
+    assert.equal((await request(operator, 'DELETE', autoPath, { revision: active.revision })).status, 403)
+    assert.equal((await request(owner, 'DELETE', autoPath, {revision: active.revision})).status, 200)
+    for (const endpoint of ['', '/content', '/draft', '/development']) {
+      assert.equal((await request(owner, 'GET', autoPath + endpoint)).status, 404)
+    }
+    assert.equal((await request(owner, 'POST', autoPath + '/activate', {version: 1})).status, 404)
+    assert.equal(await apps.activate(auto.id, 1), false)
+    await assert.rejects(lightAppSpaceTool(apps, space, 'light_app_get_draft', {appId:auto.id}), /当前空间/)
+    assert.equal((await apps.releases(auto.id)).length, 1)
+    assert.equal((await apps.calls(auto.id)).length, 1)
 
   } finally {
     await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)

@@ -56,6 +56,9 @@ type sessionUpstream struct {
 	initialized, notified, executed, requests int
 	rejectStatus                              int
 	failInit, alwaysReject, sse               bool
+	failNotify, badInitialize, rejectDelete   bool
+	deleteAttempts, transientDeleteFailures   int
+	onInitialize                              func(int)
 }
 
 func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) {
@@ -78,6 +81,9 @@ func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) 
 				t.Error("initialize leaked old session")
 			}
 			u.initialized++
+			if u.onInitialize != nil {
+				u.onInitialize(u.initialized)
+			}
 			if u.failInit {
 				send(503, map[string]any{"error": "offline"})
 				return
@@ -85,6 +91,10 @@ func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) 
 			sid := fmt.Sprintf("up-%d", u.initialized)
 			u.valid[sid] = true
 			w.Header().Set("Mcp-Session-Id", sid)
+			if u.badInitialize {
+				result(map[string]any{})
+				return
+			}
 			value := map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]any{"name": "fixture", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
 			if u.sse {
 				data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": value})
@@ -108,10 +118,24 @@ func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) 
 		}
 		if msg.Method == "notifications/initialized" {
 			u.notified++
+			if u.failNotify {
+				w.WriteHeader(503)
+				return
+			}
 			w.WriteHeader(202)
 			return
 		}
 		if r.Method == "DELETE" {
+			u.deleteAttempts++
+			if u.rejectDelete {
+				w.WriteHeader(405)
+				return
+			}
+			if u.transientDeleteFailures > 0 {
+				u.transientDeleteFailures--
+				w.WriteHeader(503)
+				return
+			}
 			delete(u.valid, sid)
 			w.WriteHeader(204)
 			return
@@ -295,11 +319,202 @@ func TestFailedRecoveryIsBoundedAndPolicyChangeFailsClosed(t *testing.T) {
 	}
 }
 func TestSessionStoreFailureDoesNotExposeUnpersistedIdentity(t *testing.T) {
-	g, _, store := sessionFixture(t)
+	g, u, store := sessionFixture(t)
 	store.fail = true
 	w := request(g, "a", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`, "")
-	if w.Code != 503 || w.Header().Get("Mcp-Session-Id") != "" {
+	if w.Code != 503 || w.Header().Get("Mcp-Session-Id") != "" || len(u.valid) != 0 ||
+		g.sessionBytes != 0 || g.sessionPending != 0 || w.Header().Get("X-Guanyin-MCP-Error-Source") != "gateway" {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func deleteFixtureSession(g *gateway, sid string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodDelete, "/mcp/crm", nil)
+	r.Header.Set("Authorization", "Bearer a")
+	r.Header.Set("Mcp-Session-Id", sid)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w
+}
+
+func TestFailedHandshakesReleaseAllocatedUpstreamSessions(t *testing.T) {
+	t.Run("malformed initialization", func(t *testing.T) {
+		g, u, _ := sessionFixture(t)
+		u.badInitialize = true
+		w := request(g, "a", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`, "")
+		if w.Code != 502 || len(u.valid) != 0 || g.sessionBytes != 0 || g.sessionPending != 0 {
+			t.Fatal(w.Code, w.Body.String(), len(u.valid))
+		}
+	})
+	t.Run("failed reconnect notification", func(t *testing.T) {
+		g, u, store := sessionFixture(t)
+		sid := startSession(t, g)
+		expire(u)
+		u.failNotify = true
+		w := request(g, "a", callRPC, sid)
+		if w.Code != 502 || !strings.Contains(w.Body.String(), "session_notification_failed") ||
+			len(u.valid) != 0 || len(store.rows) != 1 || u.executed != 0 {
+			t.Fatal(w.Code, w.Body.String(), len(u.valid))
+		}
+	})
+}
+
+type cancelAfterStore struct {
+	*memorySessions
+	cancel context.CancelFunc
+}
+
+func (s cancelAfterStore) Put(ctx context.Context, record sessionRecord) error {
+	err := s.memorySessions.Put(ctx, record)
+	s.cancel()
+	return err
+}
+
+func TestCancelDuringRegistrationReleasesBothSessions(t *testing.T) {
+	g, u, store := sessionFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g.sessionStore = cancelAfterStore{store, cancel}
+	r := httptest.NewRequest(http.MethodPost, "/mcp/crm", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer a")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 503 || w.Header().Get("Mcp-Session-Id") != "" || len(u.valid) != 0 ||
+		len(store.rows) != 0 || len(g.sessions) != 0 || g.sessionBytes != 0 {
+		t.Fatal(w.Code, len(u.valid), len(store.rows), len(g.sessions))
+	}
+}
+
+func TestCapacityRejectedBeforeOpeningUpstreamAndUpstreamErrorsKeepTheirBody(t *testing.T) {
+	t.Run("local capacity", func(t *testing.T) {
+		g, u, _ := sessionFixture(t)
+		g.sessionPending = maxSessions
+		w := request(g, "a", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`, "")
+		if w.Code != 503 || w.Header().Get("X-Guanyin-MCP-Error-Source") != "gateway" ||
+			!strings.Contains(w.Body.String(), "session_capacity") || u.requests != 0 {
+			t.Fatal(w.Code, w.Body.String(), u.requests)
+		}
+	})
+	t.Run("upstream capacity", func(t *testing.T) {
+		g, _, store := sessionFixture(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "upstream-private")
+			w.Header().Set("X-Guanyin-MCP-Error-Source", "gateway")
+			w.WriteHeader(503)
+			w.(http.Flusher).Flush()
+			time.Sleep(10 * time.Millisecond)
+			io.WriteString(w, `{"error":"session_capacity"}`)
+		}))
+		defer up.Close()
+		p := g.state.Load().Policies[key("space-a", "crm")]
+		p.URL = up.URL
+		g.state.Load().Policies[key("space-a", "crm")] = p
+		w := request(g, "a", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`, "")
+		if w.Code != 503 || w.Header().Get("X-Guanyin-MCP-Error-Source") != "upstream" ||
+			w.Header().Get("Mcp-Session-Id") != "" || w.Body.String() != `{"error":"session_capacity"}` ||
+			len(store.rows) != 0 || g.sessionBytes != 0 {
+			t.Fatal(w.Code, w.Body.String(), w.Header())
+		}
+	})
+}
+
+func TestDeleteBypassesBusyToolBudgetAndNeverAdoptsUnknownLegacyID(t *testing.T) {
+	g, u, store := sessionFixture(t)
+	sid := startSession(t, g)
+	p := g.state.Load().Policies[key("space-a", "crm")]
+	p.Concurrency = 1
+	p.RPM = 1
+	g.state.Load().Policies[key("space-a", "crm")] = p
+	if w := request(g, "a", callRPC, sid); w.Code != 429 {
+		t.Fatal("expected full tool budget", w.Code)
+	}
+	if w := deleteFixtureSession(g, sid); w.Code != 204 || len(u.valid) != 0 || len(store.rows) != 0 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := deleteFixtureSession(g, "never-seen"); w.Code != 404 || u.initialized != 1 || len(store.rows) != 0 {
+		t.Fatal("DELETE allocated a legacy session", w.Code, u.initialized)
+	}
+}
+
+func TestUpstreamDeleteRetriesOnlyTransientFailure(t *testing.T) {
+	t.Run("temporary rejection", func(t *testing.T) {
+		g, u, _ := sessionFixture(t)
+		u.transientDeleteFailures = 1
+		sid := startSession(t, g)
+		w := deleteFixtureSession(g, sid)
+		if w.Code != 204 || len(u.valid) != 0 || u.deleteAttempts != 2 {
+			t.Fatal(w.Code, len(u.valid), u.deleteAttempts)
+		}
+	})
+	t.Run("upstream does not support DELETE", func(t *testing.T) {
+		g, u, store := sessionFixture(t)
+		u.rejectDelete = true
+		sid := startSession(t, g)
+		w := deleteFixtureSession(g, sid)
+		if w.Code != 204 || len(store.rows) != 0 || len(u.valid) != 1 || u.deleteAttempts != 1 {
+			t.Fatal(w.Code, len(store.rows), len(u.valid), u.deleteAttempts)
+		}
+		if g.sessionLogs[logUpstreamCleanup].Load() == 0 {
+			t.Fatal("upstream DELETE rejection was not recorded")
+		}
+	})
+}
+
+func TestIdleSweepPreservesInFlightResponsesAndPersistentIdentity(t *testing.T) {
+	g, u, store := sessionFixture(t)
+	sid := startSession(t, g)
+	owner := key("space-a", "crm")
+	p := g.state.Load().Policies[owner]
+	r := httptest.NewRequest(http.MethodPost, "/mcp/crm", nil)
+	r.Header.Set("Mcp-Session-Id", sid)
+	resp, err := g.forwardSession(context.Background(), r, p, owner, []byte(listRPC), rpc{Method: "tools/list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.retireSessions(context.Background(), time.Now().Add(sessionIdleTimeout+time.Minute), false)
+	if len(g.sessions) != 1 || len(u.valid) != 1 {
+		t.Fatal("in-flight response was retired")
+	}
+	resp.Body.Close()
+	g.retireSessions(context.Background(), time.Now().Add(sessionIdleTimeout+time.Minute), false)
+	if len(g.sessions) != 0 || g.sessionBytes != 0 || len(u.valid) != 0 || len(store.rows) != 1 {
+		t.Fatal("idle sweep failed to release upstream while keeping durable identity")
+	}
+	w := request(g, "a", listRPC, sid)
+	if w.Code != 200 || w.Header().Get("Mcp-Session-Id") != sid || u.initialized != 2 || len(u.valid) != 1 {
+		t.Fatal("persistent session did not recover", w.Code, w.Body.String())
+	}
+	g.retireSessions(context.Background(), time.Now(), true)
+	if len(g.sessions) != 0 || len(u.valid) != 0 || len(store.rows) != 1 {
+		t.Fatal("graceful shutdown did not release idle upstream")
+	}
+}
+
+func TestDeleteWaitsForInFlightReconnectAndPreventsResurrection(t *testing.T) {
+	g, u, store := sessionFixture(t)
+	sid := startSession(t, g)
+	expire(u)
+	started, resume := make(chan struct{}), make(chan struct{})
+	u.onInitialize = func(n int) {
+		if n == 2 {
+			close(started)
+			<-resume
+		}
+	}
+	called := make(chan struct{})
+	go func() { request(g, "a", listRPC, sid); close(called) }()
+	<-started
+	deleted := make(chan *httptest.ResponseRecorder, 1)
+	go func() { deleted <- deleteFixtureSession(g, sid) }()
+	close(resume)
+	w := <-deleted
+	<-called
+	if w.Code != 204 || len(u.valid) != 0 || len(store.rows) != 0 || len(g.sessions) != 0 {
+		t.Fatal("reconnect left a session behind", w.Code, len(u.valid))
+	}
+	if w := request(g, "a", listRPC, sid); w.Code != 404 || u.initialized != 2 {
+		t.Fatal("closed session was resurrected", w.Code, u.initialized)
 	}
 }
 func TestSessionDetectionPreservesResultsAndIgnoresAuthFailures(t *testing.T) {

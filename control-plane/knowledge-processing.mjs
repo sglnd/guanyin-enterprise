@@ -1,3 +1,5 @@
+export const MAX_WIKI_CHARACTERS = 30000;
+
 export const uploadDefaults = Object.freeze({
   strategy: "structured",
   chunkSize: 1000,
