@@ -7,6 +7,7 @@ import { join } from "node:path";
 import http from "node:http";
 import { once } from "node:events";
 import pg from "pg";
+import ExcelJS from "exceljs";
 import { Knowledge } from "../knowledge.mjs";
 import { knowledgeModels } from "../knowledge-models.mjs";
 import { knowledgeTool } from "../knowledge-http.mjs";
@@ -260,6 +261,42 @@ test(
       assert.equal(readiness.chat.state, "available");
       assert.equal(readiness.embedding.dimensions, 2);
       await assert.rejects(k.modelStatus(b, pub, true), /权限/);
+      const inventory = (await k.create(a, { name: "大表明细测试" })).id;
+      const wb = new ExcelJS.Workbook();
+      const sheet = wb.addWorksheet("设备清单");
+      sheet.addRow(["机房", "序列号", "备注"]);
+      sheet.addRow(["测试机房甲", "DEVICE-A001"]);
+      sheet.addRow([null, "DEVICE-A002"]);
+      sheet.mergeCells("A2:A3");
+      for (let i = 4; i < 124; i++) sheet.getRow(i).values = [null, `DEVICE-${i}`, "测试备注".repeat(50)];
+      sheet.getRow(10050).values = [null, "DEVICE-LAST-987", "最后一行测试备注"];
+      const inventoryDoc = await k.upload(a, inventory, "设备明细.xlsx", Buffer.from(await wb.xlsx.writeBuffer()), undefined, { generateMetadata: true });
+      const originalDraft = k.models.draft;
+      k.models.draft = async () => assert.fail("大表无需调用整理模型");
+      try {
+        await k.tick();
+      } finally {
+        k.models.draft = originalDraft;
+      }
+      const [review] = (await k.detail(a, inventory)).documents;
+      assert.equal(review.state, "review", review.error);
+      assert.equal(review.model_info.spreadsheetRowCount, 124);
+      assert.deepEqual(review.keywords, ["Excel 明细"]);
+      assert.deepEqual((await k.search({ user: a }, "DEVICE-LAST-987", inventory)).results, []);
+      const edit = await k.edit(a, inventory, inventoryDoc.id, {
+        version: inventoryDoc.version, editRevision: review.edit_revision,
+        content: review.draft, summary: review.summary, keywords: review.keywords,
+      });
+      await k.queue(a, inventory, inventoryDoc.id, { publish: true, editRevision: edit.edit_revision });
+      await k.tick();
+      assert.equal((await k.detail(a, inventory)).documents[0].state, "published");
+      const [last] = (await k.search({ user: a }, "查一下 DEVICE-LAST-987 的备注", inventory)).results;
+      assert.equal(last.match_type, "spreadsheet");
+      assert.match(last.content, /设备清单 · 第 10050 行[\s\S]*最后一行测试备注/);
+      const [merged] = (await k.search({ user: a }, "DEVICE-A002", inventory)).results;
+      assert.match(merged.content, /A3（合并自 A2）: 测试机房甲/);
+      await assert.rejects(k.search({ user: c }, "DEVICE-A002", inventory), /无知识库权限/);
+
       const multipart = await k.upload(
         a,
         personal,
@@ -709,6 +746,7 @@ test(
         k.bind(a, pub, { spaceId: "invalid", remove: true }),
         /空间无效/,
       );
+
       assert.ok(
         Number(
           (await pool.query("SELECT count(*) FROM knowledge_audit")).rows[0]

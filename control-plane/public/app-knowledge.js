@@ -1,5 +1,5 @@
 import {
-  KNOWLEDGE_FILE_LIMIT_MB, KNOWLEDGE_XLSX_LIMIT_MB, supportsStructuredImport,
+  isKnowledgeSpreadsheet, KNOWLEDGE_FILE_LIMIT_MB, KNOWLEDGE_XLSX_LIMIT_MB, supportsStructuredImport,
 } from "./app-knowledge-limits.js";
 import {
   validateUploadFile,
@@ -624,7 +624,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
             r.results
               .map(
                 (x, i) =>
-                  `<article class="kb-panel kb-hit"><div class="kb-hit-head"><strong>${i + 1}. ${html(x.title)}</strong><span class="pill">v${x.version}</span></div><p>${html(x.library_name)} · 相关度 ${Number(x.score).toFixed(3)}</p><pre>${html(x.content)}</pre><a href="/api/knowledge/${x.library_id}/documents/${x.document_id}/source?version=${x.version}">下载对应版本原文 ↗</a></article>`,
+                  `<article class="kb-panel kb-hit"><div class="kb-hit-head"><strong>${i + 1}. ${html(x.title)}</strong><span class="pill">v${x.version}</span></div><p>${html(x.library_name)} · ${x.match_type === "spreadsheet" ? "表格明细匹配" : `相关度 ${Number(x.score).toFixed(3)}`}</p><pre>${html(x.content)}</pre><a href="/api/knowledge/${x.library_id}/documents/${x.document_id}/source?version=${x.version}">下载对应版本原文 ↗</a></article>`,
               )
               .join("") ||
             '<div class="kb-empty"><h3>暂无命中结果</h3><p>请确认资料已审核发布，或换一种提问方式。</p></div>';
@@ -756,7 +756,8 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
     const alive = () => !disposed && p.open && epoch === sessionEpoch;
     const pending = () =>
       entries.filter((e) => ["pending", "failed"].includes(e.state));
-    const canUpload = (entry) => modelOkay || supportsStructuredImport(entry.file.name);
+    const canUpload = (entry) => modelOkay || supportsStructuredImport(entry.file.name) || isKnowledgeSpreadsheet(entry.file.name);
+    const offlineUploadNote = "Word、Markdown、PDF 和 XLSX 仍可上传。大表可直接整理为待审核的明细索引。";
     const phaseText = (d) => {
       if (d.state === "failed")
         return `${{ parsing: "解析", drafting: "Wiki 整理", indexing: "索引生成" }[d.phase] || "后台处理"}失败：${d.error || "请重试"}`;
@@ -931,13 +932,13 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
             ? "模型已配置 · 连接待检测"
             : "模型配置或连接不可用";
         p.querySelector("#kb-model-check-note").textContent =
-          `整理：${result.chat?.message || "未配置"}；向量：${result.embedding?.message || "未配置"}${result.checkedAt ? " · 检测于 " + time(result.checkedAt) : "。连接检测会产生少量模型调用。"}${modelOkay ? "" : " Word、Markdown 和 PDF 仍可上传，整理失败后可人工审核。"}`;
+          `整理：${result.chat?.message || "未配置"}；向量：${result.embedding?.message || "未配置"}${result.checkedAt ? " · 检测于 " + time(result.checkedAt) : "。连接检测会产生少量模型调用。"}${modelOkay ? "" : " " + offlineUploadNote}`;
       } catch (error) {
         if (!alive()) return;
         modelOkay = false;
         p.querySelector("#kb-model-health").textContent = "无法确认模型状态";
         p.querySelector("#kb-model-check-note").textContent =
-          error.message + "。Word、Markdown 和 PDF 仍可上传，整理失败后可人工审核。";
+          error.message + "。" + offlineUploadNote;
       } finally {
         if (alive()) {
           button.disabled = false;
@@ -1118,6 +1119,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
         d.stage === "parse" && d.phase === "drafting",
       libraryId = selected;
     const ocrPages = d.model_info?.ocrPages || [];
+    const spreadsheetRowCount = d.model_info?.spreadsheetRowCount;
     let tags = [...(d.keywords || [])],
       busy = false;
     const opts = d.processing_options?.strategy
@@ -1130,6 +1132,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
       <section class="kb-review-summary"><div class="kb-field-heading"><label for="kb-review-summary-text">文档摘要 <small>summary</small></label><span id="kb-summary-count">${(d.summary || "").length} 字</span></div>${hasMetadata ? `<textarea id="kb-review-summary-text" name="summary" rows="4" maxlength="500" ${editable ? "" : "readonly"}>${html(d.summary || "")}</textarea>` : '<p class="kb-no-metadata">此版本未生成摘要，正文和原文可正常查阅。</p>'}</section>
       <section class="kb-review-tags"><div class="kb-field-heading"><label for="kb-tag-input">关键词与知识标签 <small>keywords</small></label><span id="kb-tag-count"></span></div>${hasMetadata ? '<input type="hidden" name="keywords">' : ""}<div class="kb-tag-editor"><div id="kb-tag-chips"></div>${hasMetadata && editable ? '<input id="kb-tag-input" maxlength="30" placeholder="输入标签后按 Enter 添加" aria-label="新增关键词"><button type="button" class="kb-text-button" id="kb-add-tag">＋ 添加标签</button>' : ""}</div><p id="kb-tag-error" class="kb-error" role="status"></p><small>用于资料筛选与知识检索辅助，请与 Wiki 一同核对。</small></section>
       <section class="kb-review-wiki"><div class="kb-field-heading"><label for="kb-wiki-content">Wiki 结构化正文 <small>MARKDOWN</small></label></div><div id="kb-wiki-preview" class="kb-wiki ${editable ? "hidden" : ""}">${wikiPreview(d.draft)}</div><textarea id="kb-wiki-content" name="content" class="${editable ? "" : "hidden"}" rows="24" ${editable ? "" : "readonly"}>${html(d.draft || "尚未生成 Wiki，处理完成后可在此查看。")}</textarea></section></form>
+      ${spreadsheetRowCount ? `<p>已保留 ${html(spreadsheetRowCount)} 行 Excel 明细。发布后可检索原始行，审核时可下载完整原文。</p>` : ""}
       ${ocrPages.length ? `<p class="kb-error">PDF 第 ${html(ocrPages.join("、"))} 页未提取到文字，可能需要 OCR。</p>` : ""}
       ${hasSource ? '<details id="kb-structured-source" class="kb-review-info-card"><summary>预览结构化原文</summary><div class="kb-wiki"></div></details>' : ""}</main>
       <aside class="kb-review-aside"><section class="kb-review-info-card"><h3>${icon("layers")} 生成记录与排错</h3><dl><dt>切分策略</dt><dd>${opts ? `${opts.strategy === "structured" ? "标题与段落" : "固定长度"} · ${opts.chunkSize} 字符 · 重叠 ${opts.overlap}` : "历史版本默认切分"}</dd><dt>生成模型</dt><dd>${html(d.model_info?.chatModel || "未记录")}</dd>${draftProgressText(d) ? `<dt>分段进度</dt><dd>${html(draftProgressText(d))}</dd>` : ""}<dt>最近更新</dt><dd>${html(time(d.updated_at))}</dd></dl>${detail.library.maintain && attempts.length ? `<details class="kb-generation-diagnostics"><summary>${attempts.length} 次生成记录</summary>${attempts.map((a, i) => `<p>第 ${i + 1} 次${a.section ? " · 第 " + html(a.section) + " 段" : ""} · 预算 ${html(a.maxOutputTokens)} token<br>结束原因：${html(a.finishReason)}${a.problem ? " / " + html(a.problem) : ""}<br>生成用量：${html(a.completionTokens ?? "未返回")} · 推理用量：${html(a.reasoningTokens ?? "未返回")}</p>`).join("")}<small>length 为输出截断，可由管理员调整模型设置后重试。</small></details>` : ""}</section>

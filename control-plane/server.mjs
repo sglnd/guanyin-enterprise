@@ -1,5 +1,5 @@
 import { appRunTokenHash } from './light-app-store.mjs'
-import { lightAppsHttp, lightAppSpaceTool, lightAppTools } from './light-apps.mjs'
+import { lightAppsHttp, lightAppSpaceTool, lightAppTools, lightAppDevelopmentFailure } from './light-apps.mjs'
 import { callLightAppMcp, lightAppSkillCatalog } from './light-app-capabilities.mjs'
 import { knowledgeHttp, knowledgeTools, knowledgeTool } from './knowledge-http.mjs'
 import { knowledgeModels } from './knowledge-models.mjs'
@@ -784,11 +784,8 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
     const sessionId = await store.lightApps.develop(app.id, user.id, requirement, async (draft, markCreated) => {
       const { sessionId, requestId } = draft
       if (!draft.created) {
-        const result = await adapter.initializeDefaultWorkspace()
-        const workspaceId = result?.workspace?.workspaceId
-        if (!workspaceId) throw new Error('空间未返回默认工作区')
-        const created = await adapter.createSession({ workspaceId, sessionId })
-        if (created.sessionId !== sessionId) throw new Error('空间没有接受指定会话标识')
+        const created = await adapter.createDevelopmentSession(sessionId)
+        if (created?.sessionId !== sessionId) throw new Error('空间没有接受指定会话标识')
         await markCreated()
       }
       await adapter.renameSession(sessionId, `应用开发 · ${app.name}`)
@@ -826,14 +823,10 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
   } catch (error) {
     if (error.status) throw error
     const code = error.code || error.cause?.code || error.name
-    console.error('light app development session unavailable', { space: instance.id, stage, code, httpStatus: error.httpStatus })
-    if (stage === 'session' && (code === 'ECONNREFUSED' || error.httpStatus === 503)) return { starting: true }
-    const message = error.httpStatus === 404
-      ? '当前 DSH 镜像未提供所需的应用会话接口，请核对空间是否已升级到观因企业版 DSH 0.2.1-rc.3-gy.ent.12 或兼容版本'
-      : stage === 'prompt'
-        ? '开发会话已创建，空间未能接收开发需求。请检查空间的模型配置或稍后重试'
-        : '空间未能准备开发会话，请检查 DSH 服务就绪状态与控制台日志后重试'
-    throw Object.assign(new Error(message), { status: 502 })
+    const failure = lightAppDevelopmentFailure(error, stage)
+    if (failure.starting) return failure
+    console.error('light app development session unavailable', { space: instance.id, stage, code, method: error.dshMethod, httpStatus: error.httpStatus })
+    throw Object.assign(new Error(failure.message), { status: failure.status })
   } finally { developmentRequests.delete(key) }
 }
 

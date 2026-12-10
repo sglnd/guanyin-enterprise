@@ -4,6 +4,23 @@ const toolName = /^[A-Za-z0-9_.:-]{1,128}$/
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }) }
 
+export function lightAppDevelopmentFailure(error, stage) {
+  const code = error.code || error.cause?.code || error.name
+  if (stage === 'session' && (code === 'DSH_AUTH_PENDING' || code === 'ECONNREFUSED' || error.httpStatus === 503)) {
+    return { starting: true }
+  }
+  if (error.dshMethod && error.httpStatus === 405) {
+    return { status: 409, message: '应用所属空间缺少开发会话接口，请将该空间升级到 观因企业版 DSH 0.2.1-rc.3-gy.ent.12 或兼容版本后重试' }
+  }
+  if (error.dshMethod && error.httpStatus === 404) {
+    return { status: 502, message: '空间的开发会话接口不可用，请核对该空间的 DSH 镜像版本及内部认证配置' }
+  }
+  const message = stage === 'prompt'
+    ? '开发会话已创建，空间未能接收开发需求。请检查空间的模型配置或稍后重试'
+    : '空间未能准备开发会话，请查看控制台日志中的 DSH 调用阶段及错误码后重试'
+  return { status: 502, message }
+}
+
 const starter = {
   'index.html': `<main class="page">
   <header>

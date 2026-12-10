@@ -1,7 +1,7 @@
-import { spreadsheetSections } from "./knowledge-spreadsheet.mjs";
+import { spreadsheetSearch, spreadsheetSections } from "./knowledge-spreadsheet.mjs";
 import { wordSections } from "./knowledge-word.mjs";
 import { markdownSections, markdownWikiChunks, packSections } from "./knowledge-markdown.mjs";
-import { knowledgeFileLimitMb, supportsStructuredImport } from "./public/app-knowledge-limits.js";
+import { isKnowledgeSpreadsheet, knowledgeFileLimitMb, supportsStructuredImport } from "./public/app-knowledge-limits.js";
 import {
   initializeVectors,
   ensureVectorIndex,
@@ -86,6 +86,7 @@ export class Knowledge {
  DROP TRIGGER IF EXISTS knowledge_version_changed ON knowledge_versions;
  CREATE TRIGGER knowledge_version_changed BEFORE INSERT OR UPDATE OF draft,state ON knowledge_versions FOR EACH ROW EXECUTE FUNCTION knowledge_version_timestamp();
  CREATE TABLE IF NOT EXISTS knowledge_chunks(document_id uuid,version integer,position integer,content text NOT NULL,embedding jsonb NOT NULL,model_key text NOT NULL,PRIMARY KEY(document_id,version,position),FOREIGN KEY(document_id,version) REFERENCES knowledge_versions(document_id,version));
+ CREATE TABLE IF NOT EXISTS knowledge_spreadsheet_rows(document_id uuid,version integer,sheet text,row_number integer,content text NOT NULL,PRIMARY KEY(document_id,version,sheet,row_number),FOREIGN KEY(document_id,version) REFERENCES knowledge_versions(document_id,version));
  CREATE TABLE IF NOT EXISTS knowledge_space_epochs(space_id uuid PRIMARY KEY REFERENCES instances(id),epoch bigint NOT NULL DEFAULT 0);
  CREATE OR REPLACE FUNCTION knowledge_member_epoch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO knowledge_space_epochs(space_id,epoch) VALUES(NEW.instance_id,1) ON CONFLICT(space_id) DO UPDATE SET epoch=knowledge_space_epochs.epoch+1; RETURN NEW; END $$;
  DROP TRIGGER IF EXISTS knowledge_member_added ON instance_members;
@@ -407,16 +408,18 @@ export class Knowledge {
   }
   async detail(user, lib) {
     const k = await this.library(user, lib);
+    const chunkCount = `((SELECT count(*) FROM knowledge_chunks c WHERE c.document_id=d.id AND c.version=d.published_version)
+      +(SELECT count(*) FROM knowledge_spreadsheet_rows r WHERE r.document_id=d.id AND r.version=d.published_version))::int AS chunk_count`;
     let documents = (
       await this.pool.query(
-        `SELECT d.*,v.state,v.error,v.draft,v.quotes,v.edit_revision,v.filename,v.processing_options,v.summary,v.keywords,v.phase,v.stage,v.sha256,v.byte_size,v.updated_at,(SELECT count(*)::int FROM knowledge_chunks c WHERE c.document_id=d.id AND c.version=d.published_version) AS chunk_count,v.model_info FROM knowledge_documents d JOIN knowledge_versions v ON v.document_id=d.id AND v.version=d.current_version WHERE d.library_id=$1 AND NOT d.deleted ORDER BY d.created_at DESC LIMIT 100`,
+        `SELECT d.*,v.state,v.error,v.draft,v.quotes,v.edit_revision,v.filename,v.processing_options,v.summary,v.keywords,v.phase,v.stage,v.sha256,v.byte_size,v.updated_at,${chunkCount},v.model_info FROM knowledge_documents d JOIN knowledge_versions v ON v.document_id=d.id AND v.version=d.current_version WHERE d.library_id=$1 AND NOT d.deleted ORDER BY d.created_at DESC LIMIT 100`,
         [lib],
       )
     ).rows;
     if (!k.maintain)
       documents = (
         await this.pool.query(
-          `SELECT d.id,d.title,d.published_version AS current_version,v.draft,v.quotes,v.state,v.filename,v.processing_options,v.summary,v.keywords,v.phase,v.stage,v.sha256,v.byte_size,v.updated_at,(SELECT count(*)::int FROM knowledge_chunks c WHERE c.document_id=d.id AND c.version=d.published_version) AS chunk_count,v.model_info FROM knowledge_documents d JOIN knowledge_versions v ON v.document_id=d.id AND v.version=d.published_version WHERE d.library_id=$1 AND NOT d.deleted ORDER BY d.created_at DESC LIMIT 100`,
+          `SELECT d.id,d.title,d.published_version AS current_version,v.draft,v.quotes,v.state,v.filename,v.processing_options,v.summary,v.keywords,v.phase,v.stage,v.sha256,v.byte_size,v.updated_at,${chunkCount},v.model_info FROM knowledge_documents d JOIN knowledge_versions v ON v.document_id=d.id AND v.version=d.published_version WHERE d.library_id=$1 AND NOT d.deleted ORDER BY d.created_at DESC LIMIT 100`,
           [lib],
         )
       ).rows;
@@ -771,12 +774,15 @@ export class Knowledge {
         .filter((k) => !k.reason && (!lib || lib === k.id))
         .map((k) => k.id);
     if (!libs.length) return { results: [], message: "当前空间无可用知识库" };
-    const cfg = await this.settings(),
-      key = `${cfg.embeddingProvider}/${cfg.embeddingModel}`;
-    const q = vector(await this.models.embed(cfg, query));
     let results;
     try {
-      results = await this.tx((c) => vectorSearch(c, libs, key, q));
+      results = await this.tx((c) => spreadsheetSearch(c, libs, query));
+      if (!results.length) {
+        const cfg = await this.settings();
+        const key = `${cfg.embeddingProvider}/${cfg.embeddingModel}`;
+        const q = vector(await this.models.embed(cfg, query));
+        results = await this.tx((c) => vectorSearch(c, libs, key, q));
+      }
     } catch (error) {
       if (error.code === "KNOWLEDGE_DIMENSIONS") fail(409, error.message);
       if (error.code === "57014")
@@ -980,7 +986,8 @@ export class Knowledge {
       let draftDiagnostics = job.model_info?.draftDiagnostics || null;
       let draftProgress = job.model_info?.draftProgress || null;
       let structuredSource = job.model_info?.structuredSource === true || job.model_info?.wordSource === true;
-      let ocrPages = job.model_info?.ocrPages || [];
+      let ocrPages = job.model_info?.ocrPages || [], spreadsheetRows;
+      let spreadsheetRowCount = job.model_info?.spreadsheetRowCount || 0;
       const structuredImport = supportsStructuredImport(job.filename);
       try {
         const cfg = await this.settings();
@@ -999,13 +1006,15 @@ export class Knowledge {
           embeddings = [];
         if (job.stage === "parse") {
           let parsed = {};
-          if (source === null || structuredImport || /\.xlsx$/i.test(job.filename)) {
+          if (source === null || structuredImport || isKnowledgeSpreadsheet(job.filename)) {
             await progress("parsing");
             const { parseFileIsolated } = await import("./knowledge-isolated.mjs");
             parsed = await parseFileIsolated(job.filename, await readFile(join(this.root, job.file_key)))
               .catch((error) => {
                 if (error.message === "word_table_too_large")
                   fail(413, "Word 表格结构超出处理上限，请拆分原文件后重试");
+                if (error.message === "spreadsheet_too_large")
+                  fail(413, "Excel 表格内容超出处理上限，请按工作表或行拆分后重试");
                 if (error.message === "extracted_text_too_long" && structuredImport)
                   fail(413, `结构化原文超过 ${MAX_WIKI_CHARACTERS} 字符，请拆分原文件后重试`);
                 if (error.message === "pdf_requires_ocr")
@@ -1015,10 +1024,18 @@ export class Knowledge {
             source = parsed.content;
           }
           structuredSource = Boolean(parsed.wordBlocks || parsed.pdfPages || parsed.markdown);
-          const result = await this.draftDocument(job, cfg, source, options, parsed);
-          if (!result) return;
-          ({ draft, quotes, summary, keywords, draftDiagnostics, draftProgress, ocrPages } =
-            result);
+          spreadsheetRows = parsed.spreadsheetRows;
+          if (spreadsheetRows) {
+            spreadsheetRowCount = spreadsheetRows.reduce((count, sheet) => count + sheet.rows.length, 0);
+            draft = source;
+            quotes = [];
+            summary = options.generateMetadata ? `Excel 明细，共 ${spreadsheetRows.length} 张工作表、${spreadsheetRowCount} 行数据。` : null;
+            keywords = options.generateMetadata ? ["Excel 明细"] : [];
+          } else {
+            const result = await this.draftDocument(job, cfg, source, options, parsed);
+            if (!result) return;
+            ({ draft, quotes, summary, keywords, draftDiagnostics, draftProgress, ocrPages } = result);
+          }
         } else {
           await progress("indexing");
           publishParts = structuredImport ? markdownWikiChunks(draft, options) : chunks(draft, options);
@@ -1035,6 +1052,17 @@ export class Knowledge {
             )
           ).rowCount;
           if (!active) return;
+          if (spreadsheetRows) {
+            await c.query("DELETE FROM knowledge_spreadsheet_rows WHERE document_id=$1 AND version=$2", [job.document_id, job.version]);
+            for (const { name, rows } of spreadsheetRows) {
+              for (let i = 0; i < rows.length; i += 256) {
+                const batch = rows.slice(i, i + 256);
+                await c.query(`INSERT INTO knowledge_spreadsheet_rows(document_id,version,sheet,row_number,content)
+                  SELECT $1,$2,$3,b.row_number,b.content FROM unnest($4::integer[],$5::text[]) b(row_number,content)`,
+                [job.document_id, job.version, name, batch.map((row) => row.number), batch.map((row) => row.text)]);
+              }
+            }
+          }
           if (job.stage === "publish") {
             await ensureVectorIndex(c, embeddings[0].length);
             await c.query(
@@ -1076,6 +1104,7 @@ export class Knowledge {
                 draftProgress,
                 structuredSource,
                 ocrPages,
+                ...(spreadsheetRowCount && { spreadsheetRowCount }),
                 ...(job.model_info?.manualSourceDraft && { manualSourceDraft: true }),
                 processingOptions: options,
                 embeddingDimensions: embeddings[0]?.length || null,

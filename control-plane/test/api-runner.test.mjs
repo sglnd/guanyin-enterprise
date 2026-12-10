@@ -1,10 +1,45 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { dshEventToApiEvent } from '../dsh-adapter.mjs'
+import { DshAdapter, dshEventToApiEvent } from '../dsh-adapter.mjs'
 import { validateApiInput, validateApiOutput } from '../api-runner.mjs'
+import { lightAppDevelopmentFailure } from '../light-apps.mjs'
 import { generateApiDocumentation, normalizeApiManifest } from '../api-contract.mjs'
 import { apiBuilderTools, executeApiBuilderTool, generateApiDraftWithAi } from '../api-builder-mcp.mjs'
 import { createIdentityToken, verifyIdentityToken, withoutControlPlaneCookies, withoutInboundIdentityHeaders } from '../guanyin-identity.mjs'
+
+test('application development distinguishes an older DSH image from native auth still starting', async () => {
+  let response = new Response(null, { status: 405 })
+  const adapter = new DshAdapter({ instance: { slug: 'test' }, token: 'fixture', fetchImpl: async () => response })
+  await assert.rejects(adapter.createDevelopmentSession('test-session'), error => {
+    assert.equal(error.dshMethod, 'workspace/initializeDefault')
+    assert.equal(error.httpStatus, 405)
+    const failure = lightAppDevelopmentFailure(error, 'session')
+    assert.equal(failure.status, 409)
+    assert.match(failure.message, /gy\.ent\.12/)
+    return true
+  })
+  response = Response.json({ error: 'DSH authentication token is not ready' }, { status: 502 })
+  await assert.rejects(adapter.createDevelopmentSession('test-session'), error => {
+    assert.deepEqual(lightAppDevelopmentFailure(error, 'session'), { starting: true })
+    assert.equal(lightAppDevelopmentFailure(error, 'prompt').status, 502)
+    return true
+  })
+})
+
+test('application development reuses the mounted workspace when DSH skips first-use initialization', async () => {
+  const requests = []
+  let workspaceResult
+  const adapter = new DshAdapter({ instance: { slug: 'test' }, token: 'fixture', fetchImpl: async (url, options) => {
+    requests.push(JSON.parse(options.body))
+    const value = url.endsWith('/workspace/initializeDefault') ? workspaceResult : { sessionId: 'test-session' }
+    return Response.json({ type: 'server-response', result: { ok: true, value } })
+  } })
+  assert.deepEqual(await adapter.createDevelopmentSession('test-session'), { sessionId: 'test-session' })
+  assert.deepEqual(requests.splice(0), [{}, { request: { cwd: '/workspace', sessionId: 'test-session' } }])
+  workspaceResult = { workspace: { workspaceId: 'initialized-workspace' } }
+  await adapter.createDevelopmentSession('test-session')
+  assert.deepEqual(requests, [{}, { request: { workspaceId: 'initialized-workspace', sessionId: 'test-session' } }])
+})
 
 test('public event projection omits reasoning and duplicate turn start', () => {
   assert.equal(dshEventToApiEvent({ type: 'event', event: { type: 'turn/start', data: { turn: 1 } } }), null)

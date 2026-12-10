@@ -13,7 +13,7 @@ export const knowledgeTools = [
   },
   {
     name: "knowledge_read_source",
-    description: "读取已授权知识原文的解析文本，用于核对引用。",
+    description: "读取已授权知识原文的解析文本，用于核对引用。大型 Excel 返回资料概览，可用 knowledge_search 检索原始数据行。",
     inputSchema: {
       type: "object",
       properties: {
@@ -41,6 +41,7 @@ export async function knowledgeTool(k, space, name, args) {
       args.libraryId,
       args.documentId,
       args.version,
+      { readBytes: false },
     );
     return {
       libraryId: args.libraryId,
@@ -48,6 +49,7 @@ export async function knowledgeTool(k, space, name, args) {
       version: args.version,
       title: row.title,
       content: row.source,
+      ...(row.model_info?.spreadsheetRowCount && { spreadsheetRowCount: row.model_info.spreadsheetRowCount }),
     };
   }
   throw new KnowledgeError(400, "未知知识工具");

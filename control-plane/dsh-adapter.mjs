@@ -38,15 +38,25 @@ export class DshAdapter {
   async rpc(method, args = {}, { signal, timeoutMs = 15_000 } = {}) {
     if (!RPC_METHODS.has(method)) throw new Error(`DSH Remote method is not allowed: ${method}`)
     const timeout = signal ? undefined : AbortSignal.timeout(timeoutMs)
-    const response = await this.fetchImpl(`${this.httpBase}/__guanyin/dsh-rpc/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-guanyin-token': this.token },
-      body: JSON.stringify(args),
-      signal: signal || timeout,
-    })
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok) throw Object.assign(new Error(data.error || `DSH Adapter 返回 HTTP ${response.status}`), { httpStatus: response.status })
-    return parseRpc(method, data)
+    try {
+      const response = await this.fetchImpl(`${this.httpBase}/__guanyin/dsh-rpc/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-guanyin-token': this.token },
+        body: JSON.stringify(args),
+        signal: signal || timeout,
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        const error = Object.assign(new Error(data?.error || `DSH Adapter 返回 HTTP ${response.status}`), { httpStatus: response.status })
+        // Released DSH images signal this startup race with an unstructured 502.
+        if (response.status === 502 && data?.error === 'DSH authentication token is not ready') error.code = 'DSH_AUTH_PENDING'
+        throw error
+      }
+      return parseRpc(method, data)
+    } catch (error) {
+      if (error instanceof Error) error.dshMethod = method
+      throw error
+    }
   }
 
   createSession({ cwd, workspaceId, sessionId, agentPreset } = {}, options) {
@@ -56,8 +66,14 @@ export class DshAdapter {
     } }, options)
   }
 
-  initializeDefaultWorkspace(options) {
-    return this.rpc('workspace/initializeDefault', {}, options)
+  async createDevelopmentSession(sessionId) {
+    const result = await this.rpc('workspace/initializeDefault')
+    // DSH leaves first-use initialization empty when the space already has
+    // sessions or workspaces. Use the existing space's mounted workspace then.
+    const location = result?.workspace?.workspaceId
+      ? { workspaceId: result.workspace.workspaceId }
+      : { cwd: '/workspace' }
+    return this.createSession({ ...location, sessionId })
   }
 
   renameSession(sessionId, title, options) {
