@@ -71,12 +71,19 @@ func TestPostgresSnapshotNotificationAndAudit(t *testing.T) {
 	auditCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { g.writeAudit(auditCtx, pool); close(done) }()
-	g.audit <- call{space, server, "read", 403, 5}
+	g.audit <- call{Space: space, Server: server, Tool: "read", Kind: "tools/call", Status: 403, Duration: 5}
+	open := int64(12)
+	g.audit <- call{Space: space, Server: server, Kind: "sse_listen", Status: 200, Duration: 120000, SSEOpen: &open}
 	stop()
 	<-done
 	var n int
 	if e = pool.QueryRow(ctx, `SELECT count(*) FROM mcp_gateway_calls WHERE instance_id=$1 AND status=403`, space).Scan(&n); e != nil || n != 1 {
 		t.Fatal("audit", n, e)
+	}
+	var duration, openTime int64
+	if e = pool.QueryRow(ctx, `SELECT duration_ms,sse_open_ms FROM mcp_gateway_calls
+		WHERE instance_id=$1 AND request_kind='sse_listen'`, space).Scan(&duration, &openTime); e != nil || duration != 120000 || openTime != open {
+		t.Fatal("SSE audit timing", duration, openTime, e)
 	}
 	_, _ = pool.Exec(ctx, `DELETE FROM mcp_gateway_calls WHERE instance_id=$1`, space)
 }

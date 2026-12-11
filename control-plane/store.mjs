@@ -153,6 +153,8 @@ export async function initialize({ adminUsername, adminPasswordHash }) {
       id bigserial PRIMARY KEY, instance_id uuid, server_id uuid, tool text NOT NULL DEFAULT '',
       status integer NOT NULL, duration_ms bigint NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE mcp_gateway_calls ADD COLUMN IF NOT EXISTS request_kind text;
+    ALTER TABLE mcp_gateway_calls ADD COLUMN IF NOT EXISTS sse_open_ms bigint;
     CREATE INDEX IF NOT EXISTS mcp_gateway_calls_created ON mcp_gateway_calls(created_at);
     CREATE OR REPLACE FUNCTION notify_mcp_gateway() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN PERFORM pg_notify('guanyin_mcp_config','changed'); RETURN NULL; END $$;
@@ -1062,10 +1064,13 @@ const mcpCallCutoff = "now() - interval '72 hours'"
 const mcpCallPageSize = 20
 const mcpCallPurgeBatchSize = 5000
 
-export async function listMcpGatewayCalls(page = 1) {
+export async function listMcpGatewayCalls(page = 1, toolsOnly = false) {
+  const toolFilter = toolsOnly
+    ? "AND (c.request_kind='tools/call' OR (c.request_kind IS NULL AND c.tool <> ''))"
+    : ""
   const { rows } = await pool.query(`
     WITH totals AS (
-      SELECT count(*) AS total FROM mcp_gateway_calls WHERE created_at >= ${mcpCallCutoff}
+      SELECT count(*) AS total FROM mcp_gateway_calls c WHERE c.created_at >= ${mcpCallCutoff} ${toolFilter}
     ), pagination AS (
       SELECT total, LEAST($1::bigint, GREATEST(1, (total + $2 - 1) / $2)) AS page
       FROM totals
@@ -1077,7 +1082,7 @@ export async function listMcpGatewayCalls(page = 1) {
       FROM mcp_gateway_calls c
       LEFT JOIN instances i ON i.id=c.instance_id
       LEFT JOIN mcp_servers m ON m.id=c.server_id
-      WHERE c.created_at >= ${mcpCallCutoff}
+      WHERE c.created_at >= ${mcpCallCutoff} ${toolFilter}
       ORDER BY c.created_at DESC, c.id DESC
       LIMIT $2 OFFSET (pagination.page - 1) * $2
     ) calls ON true

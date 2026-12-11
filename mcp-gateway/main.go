@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,9 +44,10 @@ type usage struct {
 	Window        time.Time
 }
 type call struct {
-	Space, Server, Tool string
-	Status              int
-	Duration            int64
+	Space, Server, Tool, Kind string
+	Status                    int
+	Duration                  int64
+	SSEOpen                   *int64
 }
 type gateway struct {
 	state          atomic.Pointer[snapshot]
@@ -146,11 +148,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	status := 403
-	tool := ""
+	audit := call{Space: space, Server: server, Kind: "protocol", Status: 403}
 	defer func() {
+		audit.Duration = time.Since(start).Milliseconds()
 		select {
-		case g.audit <- call{space, server, tool, status, time.Since(start).Milliseconds()}:
+		case g.audit <- audit:
 		default:
 			log.Print("audit queue full: event dropped")
 		}
@@ -168,13 +170,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
-			status = 413
-			fail(w, status, "request_too_large")
+			audit.Status = 413
+			fail(w, audit.Status, "request_too_large")
 			return
 		}
 		if json.Unmarshal(body, &msg) != nil || msg.JSONRPC != "2.0" || msg.Method == "" {
-			status = 400
-			fail(w, status, "invalid_rpc_or_batch")
+			audit.Status = 400
+			fail(w, audit.Status, "invalid_rpc_or_batch")
 			return
 		}
 		switch msg.Method {
@@ -182,15 +184,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// V1 deliberately exposes the initialization-based MCP era. A 400
 			// JSON-RPC method error lets dual-era clients negotiate legacy;
 			// HTTP 403 incorrectly looks like an authorization failure.
-			status = http.StatusBadRequest
+			audit.Kind = msg.Method
+			audit.Status = http.StatusBadRequest
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
+			w.WriteHeader(audit.Status)
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "Legacy MCP endpoint; use initialize (2025-11-25 or earlier)"}})
 			return
 		case "initialize", "notifications/initialized", "notifications/cancelled", "ping", "tools/list":
+			audit.Kind = msg.Method
 		case "tools/call":
-			tool = msg.Params.Name
-			if !allowed(p, tool) {
+			audit.Kind = msg.Method
+			audit.Tool = msg.Params.Name
+			if !allowed(p, audit.Tool) {
 				fail(w, 403, "tool_not_authorized")
 				return
 			}
@@ -199,9 +204,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "method_not_authorized")
 			return
 		}
-	} else if r.Method != "GET" && r.Method != "DELETE" {
-		status = 405
-		fail(w, status, "method_not_allowed")
+	} else if r.Method == http.MethodGet {
+		audit.Kind = "event_get"
+	} else if r.Method == http.MethodDelete {
+		audit.Kind = "session_delete"
+	} else {
+		audit.Status = 405
+		fail(w, audit.Status, "method_not_allowed")
 		return
 	}
 	limitKey, limitPolicy := k, p
@@ -213,8 +222,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limitPolicy.RPM = 120
 	}
 	if !g.acquire(limitKey, limitPolicy) {
-		status = 429
-		fail(w, status, "space_limit_exceeded")
+		audit.Status = 429
+		fail(w, audit.Status, "space_limit_exceeded")
 		return
 	}
 	defer g.release(limitKey)
@@ -223,42 +232,49 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := g.forwardSession(ctx, r, p, k, body, msg)
 	if err != nil {
 		w.Header().Set("X-Guanyin-MCP-Error-Source", "gateway")
-		status = 502
+		audit.Status = 502
 		var failure *sessionFailure
 		message := "session_recovery_failed"
 		if errors.As(err, &failure) {
-			status = failure.status
+			audit.Status = failure.status
 			message = failure.message
 		}
-		fail(w, status, message)
+		fail(w, audit.Status, message)
 		return
 	}
 	defer resp.Body.Close()
+	if r.Method == http.MethodGet && resp.StatusCode == http.StatusOK {
+		if contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); contentType == "text/event-stream" {
+			audit.Kind = "sse_listen"
+			elapsed := time.Since(start).Milliseconds()
+			audit.SSEOpen = &elapsed
+		}
+	}
 	if resp.StatusCode >= 400 {
 		w.Header().Set("X-Guanyin-MCP-Error-Source", "upstream")
 	}
 	if resp.Header.Get("X-Guanyin-Replay-Required") == "1" {
 		// HTTP 200 carries a JSON-RPC error; do not audit it as a successful tool call.
-		defer func() { status = 409 }()
+		defer func() { audit.Status = 409 }()
 	}
 	// Discovery is bounded and filtered for JSON and SSE responses alike.
 	if msg.Method == "tools/list" && resp.StatusCode == 200 {
 		data, err := readDiscoveryResponse(resp.Body, resp.Header.Get("Content-Type"), msg.ID, p)
 		if err != nil {
-			status = 502
+			audit.Status = 502
 			w.Header().Set("X-Guanyin-MCP-Error-Source", "gateway")
-			fail(w, status, "invalid_discovery")
+			fail(w, audit.Status, "invalid_discovery")
 			return
 		}
 		copyHeaders(w, resp)
-		status = resp.StatusCode
-		w.WriteHeader(status)
+		audit.Status = resp.StatusCode
+		w.WriteHeader(audit.Status)
 		_, _ = w.Write(data)
 		return
 	}
 	copyHeaders(w, resp)
-	status = resp.StatusCode
-	w.WriteHeader(status)
+	audit.Status = resp.StatusCode
+	w.WriteHeader(audit.Status)
 	// Flush incrementally without buffering full tool results.
 	buf := make([]byte, 32*1024)
 	for {
@@ -548,7 +564,9 @@ func (g *gateway) writeAudit(ctx context.Context, pool *pgxpool.Pool) {
 		defer cancel()
 		b := &pgx.Batch{}
 		for _, v := range batch {
-			b.Queue(`INSERT INTO mcp_gateway_calls(instance_id,server_id,tool,status,duration_ms) VALUES($1,CASE WHEN $2::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $2::text::uuid ELSE NULL END,$3,$4,$5)`, v.Space, v.Server, v.Tool, v.Status, v.Duration)
+			b.Queue(`INSERT INTO mcp_gateway_calls(instance_id,server_id,tool,status,duration_ms,request_kind,sse_open_ms)
+				VALUES($1,CASE WHEN $2::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $2::text::uuid ELSE NULL END,$3,$4,$5,$6,$7)`,
+				v.Space, v.Server, v.Tool, v.Status, v.Duration, v.Kind, v.SSEOpen)
 		}
 		if e := pool.SendBatch(c, b).Close(); e != nil {
 			log.Print("audit batch failed")

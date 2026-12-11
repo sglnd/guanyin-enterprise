@@ -183,6 +183,26 @@ test('admin pagination and deletion preserve history while revoking access', { s
         await db.query("DELETE FROM mcp_gateway_calls WHERE tool IN ('retention-expired','retention-recent')")
       }
     })
+    await t.test('MCP tool filter retains legacy calls and separates event streams', async () => {
+      const { rows } = await db.query(`INSERT INTO mcp_gateway_calls (instance_id,tool,status,duration_ms,request_kind,sse_open_ms) VALUES
+        ($1,'legacy-tool',200,4,NULL,NULL),
+        ($1,'',200,120000,'sse_listen',12),
+        ($1,'streaming-tool',200,40,'tools/call',NULL),
+        ($1,'',405,8,'event_get',NULL) RETURNING id`, [instanceId])
+      try {
+        const all = await store.listMcpGatewayCalls()
+        assert.equal(all.total, 4)
+        const stream = all.calls.find(call => call.request_kind === 'sse_listen')
+        assert.equal(Number(stream.duration_ms), 120000)
+        assert.equal(Number(stream.sse_open_ms), 12)
+        const tools = await store.listMcpGatewayCalls(6, true)
+        assert.equal(tools.total, 2)
+        assert.equal(tools.page, 1)
+        assert.deepEqual(tools.calls.map(call => call.tool), ['streaming-tool','legacy-tool'])
+      } finally {
+        await db.query('DELETE FROM mcp_gateway_calls WHERE id=ANY($1::bigint[])', [rows.map(row => row.id)])
+      }
+    })
     await t.test('deletion blocks access and new runs, retries, then hides space without erasing audit history',async()=>{
       await store.createAuditLog({id:randomUUID(),actorUserId:memberId,action:'user_chat_input',targetInstanceId:instanceId,details:{}})
       await store.beginSpaceDeletion(instanceId)

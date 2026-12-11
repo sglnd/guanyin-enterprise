@@ -1127,12 +1127,13 @@ async function api(req, res, path) {
   }
   if (path === '/api/mcp-calls' && req.method === 'GET') {
     if (!canManageMcp) return sendJson(res, 403, { error: '需要 MCP 管理员权限' })
-    const value = new URL(req.url, 'http://localhost').searchParams.get('page') ?? '1'
+    const params = new URL(req.url, 'http://localhost').searchParams
+    const value = params.get('page') ?? '1'
     const page = Number(value)
     if (!/^\d+$/.test(value) || !Number.isSafeInteger(page) || page < 1) {
       return sendJson(res, 400, { error: '页码无效' })
     }
-    return sendJson(res, 200, await store.listMcpGatewayCalls(page))
+    return sendJson(res, 200, await store.listMcpGatewayCalls(page, params.get('filter') === 'tools'))
   }
   if (path === '/api/mcp-servers' && req.method === 'GET') return sendJson(res, 200, { servers: await store.listMcpServers(), canManage: canManageMcp })
   if (path === '/api/mcp-servers' && req.method === 'POST') {

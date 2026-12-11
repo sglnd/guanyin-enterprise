@@ -295,6 +295,13 @@ const mcpCallsTime = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 })
 
+const mcpRequestLabels = new Map([
+  ['initialize', '会话初始化'], ['notifications/initialized', '初始化完成通知'],
+  ['notifications/cancelled', '取消通知'], ['tools/list', '获取工具列表'],
+  ['tools/call', '工具调用'], ['ping', 'Ping'], ['server/discover', '协议发现'],
+  ['event_get', '事件监听请求'], ['sse_listen', 'SSE 事件监听'], ['session_delete', '关闭会话'],
+])
+
 async function loadMcpCalls(page) {
   const requestId = ++mcpCallsRequest
   const previous = $('#mcp-calls-prev')
@@ -307,22 +314,27 @@ async function loadMcpCalls(page) {
   rows.replaceChildren()
   $('#mcp-calls-page').textContent = ''
   try {
-    const result = await request(`/api/mcp-calls?page=${page}`)
+    const filter = $('#mcp-calls-filter').value
+    const result = await request(`/api/mcp-calls?page=${page}&filter=${filter}`)
     if (requestId !== mcpCallsRequest) return
     mcpCallsPage = result.page
     const pageCount = Math.max(1, Math.ceil(result.total / result.pageSize))
     rows.innerHTML = result.calls.map(call => {
       const statusClass = call.status >= 200 && call.status < 300 ? 'success' : call.status >= 400 ? 'error' : 'neutral'
+      const kind = mcpRequestLabels.get(call.request_kind) || '协议请求'
+      const timing = call.request_kind === 'sse_listen'
+        ? `连接持续 ${Number(call.duration_ms) / 1000} 秒<small>上游响应 ${esc(call.sse_open_ms)} ms</small>`
+        : `${esc(call.duration_ms)} ms`
       return `<tr>
         <td><time datetime="${esc(call.created_at)}">${esc(mcpCallsTime.format(new Date(call.created_at)))}</time></td>
         <td>${esc(call.instanceName || '—')}</td>
         <td>${esc(call.serverName || '—')}</td>
-        <td><code>${esc(call.tool || '协议请求')}</code></td>
+        <td>${call.tool ? `<code>${esc(call.tool)}</code>` : esc(kind)}</td>
         <td><span class="mcp-call-code ${statusClass}">${esc(call.status)}</span></td>
-        <td>${esc(call.duration_ms)} ms</td>
+        <td>${timing}</td>
       </tr>`
     }).join('')
-    status.textContent = result.total ? `共 ${result.total} 条记录` : '最近一个月没有调用记录。'
+    status.textContent = result.total ? `共 ${result.total} 条记录` : '最近 3 天没有符合条件的记录。'
     $('#mcp-calls-page').textContent = `第 ${mcpCallsPage} / ${pageCount} 页 · 每页 ${result.pageSize} 条`
     previous.disabled = mcpCallsPage <= 1
     next.disabled = mcpCallsPage >= pageCount
@@ -339,6 +351,7 @@ $('#mcp-calls-open').onclick = () => {
   void loadMcpCalls(1)
 }
 $('#mcp-calls-refresh').onclick = () => loadMcpCalls(1)
+$('#mcp-calls-filter').onchange = () => loadMcpCalls(1)
 $('#mcp-calls-prev').onclick = () => loadMcpCalls(mcpCallsPage - 1)
 $('#mcp-calls-next').onclick = () => loadMcpCalls(mcpCallsPage + 1)
 

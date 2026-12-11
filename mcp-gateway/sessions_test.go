@@ -56,6 +56,7 @@ type sessionUpstream struct {
 	initialized, notified, executed, requests int
 	rejectStatus                              int
 	failInit, alwaysReject, sse               bool
+	listenSSE, toolSSE                        bool
 	failNotify, badInitialize, rejectDelete   bool
 	deleteAttempts, transientDeleteFailures   int
 	onInitialize                              func(int)
@@ -141,6 +142,13 @@ func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) 
 			return
 		}
 		if r.Method == "GET" {
+			if u.listenSSE {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				fmt.Fprint(w, ": keepalive\n\n")
+				w.(http.Flusher).Flush()
+				time.Sleep(40 * time.Millisecond)
+				return
+			}
 			w.WriteHeader(405)
 			return
 		}
@@ -150,6 +158,11 @@ func sessionFixture(t *testing.T) (*gateway, *sessionUpstream, *memorySessions) 
 		}
 		if msg.Method == "tools/call" {
 			u.executed++
+			if u.toolSSE {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\n\n", msg.ID)
+				return
+			}
 			result(map[string]any{"content": []any{map[string]any{"type": "text", "text": "ok"}}})
 			return
 		}
@@ -297,6 +310,60 @@ func TestSessionRecoveryDoesNotWaitForSSEClose(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+type disconnectingResponse struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w disconnectingResponse) Flush() {
+	w.ResponseRecorder.Flush()
+	w.cancel()
+}
+
+func TestCallAuditDistinguishesEventListenerFromStreamingTool(t *testing.T) {
+	g, u, _ := sessionFixture(t)
+	u.listenSSE, u.toolSSE = true, true
+	sid := startSession(t, g)
+	if audit := <-g.audit; audit.Kind != "initialize" || audit.SSEOpen != nil {
+		t.Fatal("initialize audit", audit)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/mcp/crm", nil)
+	r.Header.Set("Authorization", "Bearer a")
+	r.Header.Set("Accept", "text/event-stream")
+	r.Header.Set("Mcp-Session-Id", sid)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != ": keepalive\n\n" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if audit := <-g.audit; audit.Kind != "sse_listen" || audit.Status != 200 || audit.SSEOpen == nil || audit.Duration-*audit.SSEOpen < 25 {
+		t.Fatal("listener audit", audit)
+	}
+	if w := request(g, "a", callRPC, sid); w.Code != 200 || !strings.HasPrefix(w.Body.String(), "data:") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if audit := <-g.audit; audit.Kind != "tools/call" || audit.Tool != "read" || audit.SSEOpen != nil {
+		t.Fatal("tool audit", audit)
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	disconnected := disconnectingResponse{httptest.NewRecorder(), cancel}
+	g.ServeHTTP(disconnected, r.WithContext(ctx))
+	if audit := <-g.audit; ctx.Err() == nil || audit.Kind != "sse_listen" || audit.SSEOpen == nil ||
+		audit.Duration < *audit.SSEOpen || len(g.audit) != 0 {
+		t.Fatal("disconnect audit", audit, ctx.Err())
+	}
+	u.listenSSE = false
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	audit := <-g.audit
+	if w.Code != http.StatusMethodNotAllowed || audit.Kind != "event_get" ||
+		audit.Status != http.StatusMethodNotAllowed || audit.SSEOpen != nil {
+		t.Fatal("rejected listener audit", w.Code, audit)
+	}
+}
+
 func TestFailedRecoveryIsBoundedAndPolicyChangeFailsClosed(t *testing.T) {
 	g, u, _ := sessionFixture(t)
 	sid := startSession(t, g)

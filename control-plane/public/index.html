@@ -208,11 +208,14 @@
     </div>
     <div class="mcp-calls-toolbar">
       <p id="mcp-calls-status" role="status"></p>
-      <button id="mcp-calls-refresh" type="button" class="secondary">刷新记录</button>
+      <div class="mcp-calls-actions">
+        <select id="mcp-calls-filter" aria-label="筛选 MCP 调用记录"><option value="all">全部记录</option><option value="tools">只看工具调用</option></select>
+        <button id="mcp-calls-refresh" type="button" class="secondary">刷新记录</button>
+      </div>
     </div>
     <div class="mcp-calls-table" tabindex="0" aria-label="MCP 调用记录列表">
       <table>
-        <thead><tr><th scope="col">调用时间</th><th scope="col">工作空间</th><th scope="col">MCP 服务</th><th scope="col">工具</th><th scope="col">状态码</th><th scope="col">耗时</th></tr></thead>
+        <thead><tr><th scope="col">调用时间</th><th scope="col">工作空间</th><th scope="col">MCP 服务</th><th scope="col">请求类型 / 工具</th><th scope="col">状态码</th><th scope="col">耗时 / 连接时长</th></tr></thead>
         <tbody id="mcp-calls-list"></tbody>
       </table>
     </div>
