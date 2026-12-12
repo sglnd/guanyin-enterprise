@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { chunks, vector, cosine } from "../knowledge.mjs";
 import { parseFileIsolated } from "../knowledge-isolated.mjs";
+import { plainTextSections } from "../knowledge-processing.mjs";
 import { wordSections } from "../knowledge-word.mjs";
 import { markdownSections, markdownWikiChunks } from "../knowledge-markdown.mjs";
 import { wordTable } from "./fixtures/word-table.mjs";
@@ -33,6 +34,23 @@ test("knowledge file parser isolates UTF8 and rejects unsupported formats", asyn
     parseFileIsolated("scan.exe", Buffer.from("123")),
     /unsupported_file/,
   );
+});
+test("TXT preserves the original text and assigns the same line ranges with CRLF and LF", async () => {
+  const first = "甲".repeat(149);
+  const second = "乙".repeat(149);
+  for (const newline of ["\r\n", "\n"]) {
+    const source = [first, "", second].join(newline);
+    const parsed = await parseFileIsolated("example.txt", Buffer.from(source));
+    assert.equal(parsed.plainText, true);
+    assert.equal(parsed.content, source);
+    assert.deepEqual(
+      plainTextSections(parsed.content, { chunkSize: 200, cleanText: true }),
+      [
+        { text: first + "\n\n", locations: ["第 1 行"] },
+        { text: second, locations: ["第 3 行"] },
+      ],
+    );
+  }
 });
 test("knowledge parser extracts DOCX paragraphs and XLSX cell locations", async () => {
   const ExcelJS = (await import("exceljs")).default,

@@ -11,8 +11,10 @@ import {
   processingOptions,
   savedOptions,
   splitContent,
+  plainTextSections,
   metadataFields,
   generationPolicy,
+  MAX_PLAIN_TEXT_CHARACTERS,
   MAX_WIKI_CHARACTERS,
 } from "./knowledge-processing.mjs";
 import { randomUUID, createHash } from "node:crypto";
@@ -810,9 +812,9 @@ export class Knowledge {
     );
     return { results };
   }
-  async draftDocument(job, cfg, source, options, { sheets, wordBlocks, pdfPages, markdown }) {
+  async draftDocument(job, cfg, source, options, { sheets, wordBlocks, pdfPages, markdown, plainText }) {
     const spreadsheet = Boolean(sheets);
-    const structuredSource = Boolean(wordBlocks || pdfPages || markdown);
+    const structuredSource = Boolean(wordBlocks || pdfPages || markdown || plainText);
     const structured = spreadsheet || structuredSource;
     const draftOptions = { strategy: "structured", chunkSize: 2000, overlap: 0, cleanText: options.cleanText ?? false };
     const ocrPages = pdfPages?.filter((p) => p.imageOnly).map((p) => p.number) || [];
@@ -825,6 +827,7 @@ export class Knowledge {
       draftOptions.chunkSize,
     );
     else if (markdown) sections = packSections(markdownSections(markdown, draftOptions), draftOptions.chunkSize);
+    else if (plainText) sections = plainTextSections(source, draftOptions);
     else sections = splitContent(source, draftOptions)
       .filter((text) => text.trim()).map((text) => ({ text }));
     const total = sections.length;
@@ -1015,15 +1018,18 @@ export class Knowledge {
                   fail(413, "Word 表格结构超出处理上限，请拆分原文件后重试");
                 if (error.message === "spreadsheet_too_large")
                   fail(413, "Excel 表格内容超出处理上限，请按工作表或行拆分后重试");
-                if (error.message === "extracted_text_too_long" && structuredImport)
+                if (error.message === "extracted_text_too_long" && structuredImport) {
+                  if (/\.txt$/i.test(job.filename))
+                    fail(413, `TXT 原文超过 ${MAX_PLAIN_TEXT_CHARACTERS} 字符，请拆分原文件后重试`);
                   fail(413, `结构化原文超过 ${MAX_WIKI_CHARACTERS} 字符，请拆分原文件后重试`);
+                }
                 if (error.message === "pdf_requires_ocr")
                   fail(422, "PDF 未提取到文字，请先进行 OCR 或上传可复制文字的 PDF");
                 throw error;
               });
             source = parsed.content;
           }
-          structuredSource = Boolean(parsed.wordBlocks || parsed.pdfPages || parsed.markdown);
+          structuredSource = Boolean(parsed.wordBlocks || parsed.pdfPages || parsed.markdown || parsed.plainText);
           spreadsheetRows = parsed.spreadsheetRows;
           if (spreadsheetRows) {
             spreadsheetRowCount = spreadsheetRows.reduce((count, sheet) => count + sheet.rows.length, 0);

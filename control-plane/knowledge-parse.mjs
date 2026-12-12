@@ -2,11 +2,10 @@
 import { KnowledgeError as HttpError } from "./knowledge.mjs";
 import { readWordBlocks, wordText } from "./knowledge-word.mjs";
 import { readPdfPages } from "./knowledge-pdf.mjs";
-import { MAX_WIKI_CHARACTERS } from "./knowledge-processing.mjs";
-import { supportsStructuredImport } from "./public/app-knowledge-limits.js";
+import { MAX_PLAIN_TEXT_CHARACTERS, MAX_WIKI_CHARACTERS } from "./knowledge-processing.mjs";
 import { spreadsheetReview } from "./knowledge-spreadsheet.mjs";
 import ExcelJS from "exceljs";
-const LEGACY_EXTRACTED_LIMIT = 18000;
+const SPREADSHEET_DRAFT_LIMIT = 18000;
 const MAX_SPREADSHEET_ROWS = 25000;
 const MAX_SPREADSHEET_CELLS = 400000;
 const MAX_SPREADSHEET_CHARACTERS = 12000000;
@@ -17,7 +16,7 @@ export async function parseFile(filename, bytes) {
     locations = [],
     sheets = [];
   let wordBlocks, pdfPages, markdown;
-  const structured = supportsStructuredImport(filename);
+  const textLimit = ext === "txt" ? MAX_PLAIN_TEXT_CHARACTERS : MAX_WIKI_CHARACTERS;
   let extractedLength = 0;
   const add = (location, text, includeLocation = true) => {
     if (!text.trim()) return;
@@ -25,7 +24,7 @@ export async function parseFile(filename, bytes) {
     extractedLength += part.length + (parts.length ? 2 : 0);
     parts.push(part);
     locations.push({ location });
-    if (extractedLength > (structured ? MAX_WIKI_CHARACTERS : LEGACY_EXTRACTED_LIMIT))
+    if (extractedLength > textLimit)
       throw new HttpError(413, "extracted_text_too_long");
   };
   try {
@@ -59,12 +58,12 @@ export async function parseFile(filename, bytes) {
           spreadsheetCharacters += text.length + location.length + (numRows ? 5 : 3);
           if (++numRows > MAX_SPREADSHEET_ROWS || spreadsheetCharacters > MAX_SPREADSHEET_CHARACTERS)
             throw new HttpError(413, "spreadsheet_too_large");
-          if (spreadsheetCharacters <= LEGACY_EXTRACTED_LIMIT) add(location, text);
+          if (spreadsheetCharacters <= SPREADSHEET_DRAFT_LIMIT) add(location, text);
           rows.push({ number: row.number, text });
         });
         if (rows.length) sheets.push({ name: sheet.name, rows });
       }
-      if (spreadsheetCharacters > LEGACY_EXTRACTED_LIMIT)
+      if (spreadsheetCharacters > SPREADSHEET_DRAFT_LIMIT)
         return { content: spreadsheetReview(sheets, numRows), spreadsheetRows: sheets };
       for (const sheet of sheets) {
         sheet.verticalMerges = workbook.getWorksheet(sheet.name).model.merges.flatMap((range) => {
@@ -88,7 +87,7 @@ export async function parseFile(filename, bytes) {
       markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       add("全文", markdown, false);
     } else if (ext === "txt") {
-      add("全文", new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      add("全文", new TextDecoder("utf-8", { fatal: true }).decode(bytes), false);
     } else throw new HttpError(415, "unsupported_file");
   } catch (e) {
     if (e instanceof HttpError) throw e;
@@ -104,5 +103,6 @@ export async function parseFile(filename, bytes) {
     ...(wordBlocks && { wordBlocks }),
     ...(pdfPages && { pdfPages }),
     ...(markdown && { markdown }),
+    ...(ext === "txt" && { plainText: true }),
   };
 }

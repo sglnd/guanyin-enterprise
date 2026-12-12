@@ -757,7 +757,7 @@ export function initKnowledge({ request: transport, currentUser, esc, toast }) {
     const pending = () =>
       entries.filter((e) => ["pending", "failed"].includes(e.state));
     const canUpload = (entry) => modelOkay || supportsStructuredImport(entry.file.name) || isKnowledgeSpreadsheet(entry.file.name);
-    const offlineUploadNote = "Word、Markdown、PDF 和 XLSX 仍可上传。大表可直接整理为待审核的明细索引。";
+    const offlineUploadNote = "Word、Markdown、PDF、TXT 和 XLSX 仍可上传。大表可直接整理为待审核的明细索引。";
     const phaseText = (d) => {
       if (d.state === "failed")
         return `${{ parsing: "解析", drafting: "Wiki 整理", indexing: "索引生成" }[d.phase] || "后台处理"}失败：${d.error || "请重试"}`;

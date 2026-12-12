@@ -297,6 +297,49 @@ test(
       assert.match(merged.content, /A3（合并自 A2）: 测试机房甲/);
       await assert.rejects(k.search({ user: c }, "DEVICE-A002", inventory), /无知识库权限/);
 
+      const textSource = "第一行测试文本\r\n第二行测试文本";
+      const textDoc = await k.upload(a, personal, "巡检记录.txt", Buffer.from(textSource), undefined, { generateMetadata: false });
+      await pool.query(
+        "UPDATE knowledge_versions SET state='failed',phase='drafting',source=$2 WHERE document_id=$1 AND version=1",
+        [textDoc.id, "[全文]\n" + textSource],
+      );
+      const textState = async () => (await k.detail(a, personal)).documents.find(({ id }) => id === textDoc.id);
+      k.models.draft = async () => { throw new Error("synthetic model failure"); };
+      try {
+        await k.queue(a, personal, textDoc.id, {});
+        await k.tick();
+        const failedText = await textState();
+        assert.equal(failedText.state, "failed");
+        assert.equal(failedText.phase, "drafting");
+        assert.equal(failedText.model_info.structuredSource, true);
+        const { row } = await k.source({ user: a }, personal, textDoc.id, 1, { readBytes: false });
+        assert.equal(row.source, textSource);
+
+        k.models.draft = async (_cfg, text, { structuredSource }) => {
+          assert.equal(structuredSource, true);
+          assert.equal(text, textSource.replace("\r\n", "\n"));
+          return { content: "## 巡检概要", quotes: ["原文没有这条引用"] };
+        };
+        await k.queue(a, personal, textDoc.id, {});
+        await k.tick();
+        const generatedText = await textState();
+        assert.equal(generatedText.state, "review", generatedText.error);
+        assert.equal(generatedText.draft, "## 巡检概要\n\n来源范围：第 1–2 行");
+        assert.deepEqual(generatedText.quotes, []);
+
+        const manualText = await k.upload(a, personal, "原文审核.txt", Buffer.from(textSource + "\r\n第三行"));
+        k.models.draft = async () => { throw new Error("synthetic model failure"); };
+        await k.tick();
+        await k.useSourceDraft(a, personal, manualText.id, 1);
+        const manual = (await k.detail(a, personal)).documents.find(({ id }) => id === manualText.id);
+        assert.equal(manual.state, "review");
+        assert.equal(manual.draft, textSource + "\r\n第三行");
+        await k.remove(a, personal, manualText.id);
+        await k.remove(a, personal, textDoc.id);
+      } finally {
+        k.models.draft = originalDraft;
+      }
+
       const multipart = await k.upload(
         a,
         personal,

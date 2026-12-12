@@ -2,7 +2,7 @@ export const KNOWLEDGE_FILE_LIMIT_MB = 5;
 export const KNOWLEDGE_XLSX_LIMIT_MB = 2;
 
 export function supportsStructuredImport(filename) {
-  return /\.(docx|md|pdf)$/i.test(filename);
+  return /\.(docx|md|pdf|txt)$/i.test(filename);
 }
 
 export function isKnowledgeSpreadsheet(filename) {

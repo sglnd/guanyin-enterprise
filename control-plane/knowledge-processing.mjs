@@ -1,4 +1,5 @@
 export const MAX_WIKI_CHARACTERS = 30000;
+export const MAX_PLAIN_TEXT_CHARACTERS = 18000;
 
 export const uploadDefaults = Object.freeze({
   strategy: "structured",
@@ -80,6 +81,23 @@ export function splitContent(text, input = legacyOptions) {
   }
   return parts;
 }
+
+export function plainTextSections(source, { chunkSize, cleanText }) {
+  const normalized = source.replace(/\r\n?/g, "\n");
+  const parts = splitContent(normalized, { strategy: "structured", chunkSize, overlap: 0, cleanText: false });
+  const sections = [];
+  let line = 1;
+  for (const part of parts) {
+    const first = line;
+    line += (part.match(/\n/g) || []).length;
+    const text = cleanText ? cleanContent(part) : part;
+    if (!text.trim()) continue;
+    const last = first + (part.trimEnd().match(/\n/g) || []).length;
+    sections.push({ text, locations: [first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`] });
+  }
+  return sections;
+}
+
 export function metadataFields(summary, keywords) {
   if (
     typeof summary !== "string" ||
