@@ -31,6 +31,8 @@ export async function initializeUsage(pool){await pool.query(`CREATE TABLE IF NO
  ALTER TABLE model_usage_events ADD COLUMN IF NOT EXISTS space_version text NOT NULL DEFAULT '';
  ALTER TABLE model_usage_events ADD COLUMN IF NOT EXISTS request_id text NOT NULL DEFAULT '';
  ALTER TABLE model_usage_events ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'unknown';
+ CREATE INDEX IF NOT EXISTS usage_prompt_actor_idx ON audit_logs
+   (target_instance_id,(details->>'sessionId'),(details->>'requestId')) WHERE action='user_chat_input';
  CREATE INDEX IF NOT EXISTS usage_time_idx ON model_usage_events(occurred_at);
  CREATE INDEX IF NOT EXISTS usage_user_time_idx ON model_usage_events(user_id,occurred_at);
  CREATE INDEX IF NOT EXISTS usage_space_time_idx ON model_usage_events(space_id,occurred_at);
@@ -40,7 +42,14 @@ export async function ingestUsage(pool,instance,events){
  const rows=events.map(e=>usageEvent(e)),client=await pool.connect();let accepted=0
  try{await client.query('BEGIN')
   for(const e of rows){
-   const user=e.userId?(await client.query('SELECT id,display_name,username FROM users WHERE id=$1 AND tenant_id=$2',[e.userId,instance.tenantId])).rows[0]:null
+   // A space may report a platform admin from another tenant only for an
+   // exact, unambiguous prompt recorded by the control plane before dispatch.
+   const user=e.userId?(await client.query(`SELECT id,display_name,username FROM users
+     WHERE id=$1 AND (tenant_id=$2 OR (role='platform_admin' AND $4<>'' AND $5<>'' AND (
+       SELECT bool_and(actor_user_id=$1 AND (details->>'tenantId') IS NOT DISTINCT FROM $2::uuid::text)
+       FROM audit_logs WHERE target_instance_id=$3 AND action='user_chat_input'
+         AND details->>'sessionId'=$4 AND details->>'requestId'=$5
+     )))`,[e.userId,instance.tenantId,instance.id,e.sessionId,e.requestId])).rows[0]:null
    const result=await client.query(`INSERT INTO model_usage_events(id,space_id,tenant_id,user_id,space_name,tenant_name,user_name,session_id,provider,model,occurred_at,input_tokens,output_tokens,total_tokens,cache_read_tokens,cache_write_tokens,duration_ms,result,quality,space_version,request_id,source)
      SELECT $1,$2,$3,$4,$5,t.name,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21 FROM tenants t WHERE t.id=$3 AND $10::timestamptz>=now()-interval '1 year'
      ON CONFLICT(space_id,id) DO NOTHING`,[e.id,instance.id,instance.tenantId,user?.id||null,instance.name,user?`${user.display_name} (${user.username})`:null,e.sessionId,e.provider,e.model,e.occurredAt,e.inputTokens,e.outputTokens,e.totalTokens,e.cacheReadTokens,e.cacheWriteTokens,e.durationMs,e.result,e.quality,instance.version||'',e.requestId,e.source]);accepted+=result.rowCount
@@ -59,6 +68,10 @@ const aggregate=`count(*)::int AS calls,count(*) FILTER(WHERE result='error')::i
  round(percentile_cont(0.5) WITHIN GROUP(ORDER BY duration_ms))::text AS "p50DurationMs",
  round(percentile_cont(0.95) WITHIN GROUP(ORDER BY duration_ms))::text AS "p95DurationMs",
  round(percentile_cont(0.99) WITHIN GROUP(ORDER BY duration_ms))::text AS "p99DurationMs"`
+const usageLabel=`COALESCE(user_name, CASE source
+ WHEN 'schedule' THEN '定时任务' WHEN 'session-title' THEN '会话标题生成'
+ WHEN 'compaction' THEN '上下文压缩' WHEN 'subagent' THEN '子智能体'
+ ELSE '未归属' END)`
 export async function queryUsage(pool,params){
  const q=usageQuery(params),values=[q.from,q.to],conditions=['occurred_at >= $1','occurred_at <= $2',"occurred_at >= now()-interval '1 year'"]
  for(const [key,column] of [['userId','user_id'],['spaceId','space_id'],['tenantId','tenant_id']])if(q.filters[key]){if(q.filters[key]==='unattributed')conditions.push('user_id IS NULL');else{values.push(q.filters[key]);conditions.push(`${column}=$${values.length}`)}}
@@ -66,12 +79,12 @@ export async function queryUsage(pool,params){
  if(q.provider){values.push(q.provider);conditions.push(`provider=$${values.length}`)}
  if(q.search){values.push('%'+q.search.replace(/[\\%_]/g,'\\$&')+'%');conditions.push(`(user_name ILIKE $${values.length} OR space_name ILIKE $${values.length} OR tenant_name ILIKE $${values.length} OR model ILIKE $${values.length} OR session_id ILIKE $${values.length})`)}
  const where='WHERE '+conditions.join(' AND ')
- const dimensions={user:["COALESCE(user_id::text,'unattributed')","COALESCE(max(user_name),'未归属')"],space:['space_id::text','max(space_name)'],tenant:['tenant_id::text','max(tenant_name)'],model:["provider || '/' || model","provider || '/' || model"]}
+ const dimensions={user:[`COALESCE(user_id::text, CASE WHEN source IN ('schedule','session-title','compaction','subagent') THEN 'system:' || source ELSE 'unattributed' END)`,`max(${usageLabel})`],space:['space_id::text','max(space_name)'],tenant:['tenant_id::text','max(tenant_name)'],model:["provider || '/' || model","provider || '/' || model"]}
  const summary=(await pool.query(`SELECT ${aggregate} FROM model_usage_events ${where}`,values)).rows[0]
  const group=q.group==='detail'?'':`GROUP BY ${dimensions[q.group][0]}`
  const total=Number((await pool.query(`SELECT count(*)::int AS total FROM (SELECT 1 FROM model_usage_events ${where} ${group}) x`,values)).rows[0].total)
  const page=Math.min(q.page,Math.max(1,Math.ceil(total/q.pageSize)))
- const select=q.group==='detail'?`id,space_version AS "spaceVersion",request_id AS "requestId",source,space_id AS "spaceId",tenant_id AS "tenantId",user_id AS "userId",space_name AS "spaceName",tenant_name AS "tenantName",user_name AS "userName",session_id AS "sessionId",provider,model,occurred_at AS "occurredAt",input_tokens::text AS "inputTokens",output_tokens::text AS "outputTokens",total_tokens::text AS "totalTokens",cache_read_tokens::text AS "cacheReadTokens",cache_write_tokens::text AS "cacheWriteTokens",duration_ms::text AS "durationMs",result,quality`:`${dimensions[q.group][0]} AS id,${dimensions[q.group][1]} AS name,${aggregate}`
+ const select=q.group==='detail'?`id,space_version AS "spaceVersion",request_id AS "requestId",source,space_id AS "spaceId",tenant_id AS "tenantId",user_id AS "userId",space_name AS "spaceName",tenant_name AS "tenantName",user_name AS "userName",${usageLabel} AS "usageLabel",session_id AS "sessionId",provider,model,occurred_at AS "occurredAt",input_tokens::text AS "inputTokens",output_tokens::text AS "outputTokens",total_tokens::text AS "totalTokens",cache_read_tokens::text AS "cacheReadTokens",cache_write_tokens::text AS "cacheWriteTokens",duration_ms::text AS "durationMs",result,quality`:`${dimensions[q.group][0]} AS id,${dimensions[q.group][1]} AS name,${aggregate}`
  const rows=(await pool.query(`SELECT ${select} FROM model_usage_events ${where} ${group} ORDER BY ${q.group==='detail'?'occurred_at DESC,id':'calls DESC,id'} LIMIT $${values.length+1} OFFSET $${values.length+2}`,[...values,q.pageSize,(page-1)*q.pageSize])).rows
  const trend=(await pool.query(`SELECT to_char(occurred_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS day,${aggregate} FROM model_usage_events ${where} GROUP BY day ORDER BY day`,values)).rows
  const providers=(await pool.query("SELECT DISTINCT provider FROM model_usage_events WHERE occurred_at>=now()-interval '1 year' ORDER BY provider LIMIT 1000")).rows.map(r=>r.provider)
