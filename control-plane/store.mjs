@@ -1,7 +1,7 @@
 import { LightAppStore } from './light-app-store.mjs'
 import { Knowledge } from './knowledge.mjs'
 import { queryAuditLogs, pruneAuditLogs, shouldRecordAudit } from './audit-log.mjs'
-import { initializeUsage, ingestUsage, queryUsage, pruneUsage } from './usage.mjs'
+import { initializeUsage, ingestUsage, recordAppUsage, queryUsage, pruneUsage } from './usage.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { spaceListOptions, userListOptions } from './space-admin.mjs'
@@ -12,7 +12,7 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: Number(
 export const knowledge = new Knowledge(pool)
 export const lightApps = new LightAppStore(pool)
 
-const userColumns = `u.id, u.username, u.display_name AS "displayName", u.role, u.mcp_admin AS "mcpAdmin", u.api_admin AS "apiAdmin", u.knowledge_admin AS "knowledgeAdmin",
+const userColumns = `u.id, u.username, u.display_name AS "displayName", u.role, u.mcp_admin AS "mcpAdmin", u.api_admin AS "apiAdmin", u.knowledge_admin AS "knowledgeAdmin", u.app_admin AS "appAdmin",
   u.tenant_id AS "tenantId", u.password_hash AS "passwordHash", u.must_change_password AS "mustChangePassword", u.enabled,
   u.created_at AS "createdAt", t.name AS "tenantName"`
 const instanceColumns = `i.id, i.name, i.slug, i.version, i.image,
@@ -76,6 +76,7 @@ export async function initialize({ adminUsername, adminPasswordHash }) {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS mcp_admin boolean NOT NULL DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS api_admin boolean NOT NULL DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS knowledge_admin boolean NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS app_admin boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS instances (
       id uuid PRIMARY KEY, name text NOT NULL, slug text NOT NULL UNIQUE,
       version text NOT NULL, image text NOT NULL, tenant_id uuid NOT NULL REFERENCES tenants(id),
@@ -387,9 +388,15 @@ export async function userById(id) {
   return (await pool.query(`SELECT ${userColumns} FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 AND u.deleted_at IS NULL`, [id])).rows[0]
 }
 
-export async function updateUser(id, { displayName, role, tenantId, enabled, mcpAdmin = false, apiAdmin = false, knowledgeAdmin = false }) {
+export async function updateUser(id, { displayName, role, tenantId, enabled, mcpAdmin = false, apiAdmin = false, knowledgeAdmin = false, appAdmin }) {
   return inLiveTenant(tenantId, async client => {
-    const result = await client.query(`UPDATE users SET display_name=$2,role=$3,tenant_id=$4,enabled=$5,mcp_admin=$6,api_admin=$7,knowledge_admin=$8 WHERE id=$1 AND deleted_at IS NULL RETURNING id`, [id, displayName, role, tenantId, enabled, mcpAdmin, apiAdmin, knowledgeAdmin])
+    // Older consoles omit appAdmin. Preserve the current grant only within the same tenant.
+    const result = await client.query(`
+      UPDATE users SET display_name=$2,role=$3,tenant_id=$4,enabled=$5,
+        mcp_admin=$6,api_admin=$7,knowledge_admin=$8,
+        app_admin=COALESCE($9, tenant_id=$4 AND app_admin)
+      WHERE id=$1 AND deleted_at IS NULL RETURNING id`,
+    [id, displayName, role, tenantId, enabled, mcpAdmin, apiAdmin, knowledgeAdmin, appAdmin])
     if (!result.rowCount) throw new Error('用户不存在或已删除')
     return (await client.query(`SELECT ${userColumns} FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1`, [id])).rows[0]
   })
@@ -675,7 +682,21 @@ export async function apiRunExecutionContext(id) {
 }
 
 export async function setApiRunSession(id, sessionId) {
-  await pool.query(`UPDATE api_runs SET dsh_session_id=$2,status='running' WHERE id=$1 AND status='starting'`, [id, sessionId])
+  // The run UUID is platform-generated. External idempotency keys never identify model calls.
+  const result = await pool.query(`
+    WITH started AS (
+      UPDATE api_runs SET dsh_session_id=$2,status='running'
+      WHERE id=$1 AND status='starting' RETURNING id,instance_id,api_release_id,dsh_session_id
+    )
+    INSERT INTO usage_task_origins(space_id,tenant_id,session_id,request_id,app_id,app_name,api_id,api_name,actor_id)
+    SELECT i.id,i.tenant_id,r.dsh_session_id,r.id::text,a.id,a.name,d.id,d.name,c.actor_id
+    FROM started r JOIN instances i ON i.id=r.instance_id
+    JOIN api_releases rel ON rel.id=r.api_release_id
+    JOIN api_definitions d ON d.id=rel.api_definition_id AND d.instance_id=i.id
+    LEFT JOIN light_app_calls c ON c.api_run_id=r.id
+    LEFT JOIN light_apps a ON a.id=c.app_id AND a.instance_id=i.id
+    WHERE c.id IS NULL OR a.id IS NOT NULL`, [id, sessionId])
+  if (!result.rowCount) throw new Error('任务已终止或调用来源不匹配')
 }
 
 export async function finishApiRun(id, { status, output, errorCode, errorMessage }) {
@@ -965,7 +986,7 @@ export async function deleteUser(id, confirmName) {
     const owned = await client.query(`SELECT i.name FROM instance_members im JOIN instances i ON i.id=im.instance_id
       WHERE im.user_id=$1 AND im.access_role='owner' AND i.deleted_at IS NULL`, [id])
     if (owned.rowCount) throw new Error(`用户仍是 ${owned.rowCount} 个空间的负责人，请先移交负责人或删除空间`)
-    await client.query('UPDATE users SET deleted_at=now(),enabled=false,mcp_admin=false,api_admin=false,knowledge_admin=false WHERE id=$1', [id])
+    await client.query('UPDATE users SET deleted_at=now(),enabled=false,mcp_admin=false,api_admin=false,knowledge_admin=false,app_admin=false WHERE id=$1', [id])
     await client.query('DELETE FROM sessions WHERE user_id=$1', [id])
     await client.query('DELETE FROM instance_members WHERE user_id=$1', [id])
     await client.query('UPDATE api_credentials SET enabled=false WHERE created_by=$1', [id])
@@ -1052,6 +1073,10 @@ export async function listPendingModelSyncInstances() {
       AND c.sync_status IN ('pending','error') ORDER BY i.created_at`)).rows
 }
 
+export const recordLightAppUsage=(instance,callId,event)=>recordAppUsage(pool,instance,callId,event)
+export const registerBuilderUsage=(instance,user,sessionId,requestId)=>pool.query(
+  `INSERT INTO usage_task_origins(space_id,tenant_id,session_id,request_id,actor_id) VALUES($1,$2,$3,$4,$5)`,
+  [instance.id,instance.tenantId,sessionId,requestId,user.id])
 export const recordModelUsage = (instance, events) => ingestUsage(pool, instance, events)
 export const modelUsage = params => queryUsage(pool, params)
 export const purgeModelUsage = () => pruneUsage(pool)

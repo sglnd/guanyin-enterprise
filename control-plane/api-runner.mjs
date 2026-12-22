@@ -95,7 +95,7 @@ export class ApiRunWorker {
         for await (const frame of adapter.follow(sessionId, { signal: execution.signal })) {
           if (!submitted && frame.type === 'snapshot') {
             submitted = true
-            await adapter.prompt({ sessionId, content: [{ type: 'text', text: promptText(run.contract, run.input) }] }, { signal: execution.signal })
+            await adapter.prompt({ sessionId, requestId: run.id, content: [{ type: 'text', text: promptText(run.contract, run.input) }] }, { signal: execution.signal })
           }
           finalText += textFromAssistantEvent(frame)
           const projected = dshEventToApiEvent(frame)

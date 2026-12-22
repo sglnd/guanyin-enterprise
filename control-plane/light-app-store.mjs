@@ -24,6 +24,7 @@ export class LightAppStore {
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS access_mode text NOT NULL DEFAULT 'login'
         CHECK (access_mode IN ('login','link'));
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS draft_operations jsonb;
+      ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS libraries text[] NOT NULL DEFAULT '{}';
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
       ALTER TABLE light_apps ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES users(id);
       CREATE INDEX IF NOT EXISTS light_apps_space_idx ON light_apps(instance_id);
@@ -36,6 +37,7 @@ export class LightAppStore {
         created_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (app_id, version)
       );
+      ALTER TABLE light_app_releases ADD COLUMN IF NOT EXISTS libraries text[] NOT NULL DEFAULT '{}';
       ALTER TABLE light_app_releases ADD COLUMN IF NOT EXISTS access_mode text NOT NULL DEFAULT 'login'
         CHECK (access_mode IN ('login','link'));
       CREATE TABLE IF NOT EXISTS light_app_development (
@@ -67,34 +69,34 @@ export class LightAppStore {
   }
 
   async list(user, options) {
-    const viewer = [user.id, user.tenantId, user.role === 'platform_admin']
+    const viewer = [user.id, user.tenantId, user.role === 'platform_admin', user.appAdmin === true]
     const visible = `FROM light_apps a JOIN instances i ON i.id=a.instance_id
       LEFT JOIN instance_members m ON m.instance_id=i.id AND m.user_id=$1
       WHERE a.deleted_at IS NULL AND i.deleted_at IS NULL AND i.status<>'deleting'
-        AND ($3 OR m.user_id IS NOT NULL OR (a.online AND i.tenant_id=$2 AND $1=ANY(a.audience)))`
+        AND ($3 OR (i.tenant_id=$2 AND ($4 OR m.user_id IS NOT NULL OR (a.online AND $1=ANY(a.audience)))))`
     const columns = `a.id,a.name,a.instance_id AS "instanceId",i.name AS "spaceName",
       a.active_version AS version,a.online,
-      ($3 OR m.access_role IN ('owner','operator')) IS TRUE AS "canPublish",
+      ($3 OR $4 OR m.access_role IN ('owner','operator')) IS TRUE AS "canPublish",
       ($3 OR m.user_id IS NOT NULL) AS "canDevelop"`
     const order = 'ORDER BY a.created_at DESC,a.id DESC'
     if (!options) return (await this.pool.query(`SELECT ${columns} ${visible} ${order} LIMIT 200`, viewer)).rows
 
     const { instanceId, query, status, page, pageSize, includeSpaces } = options
     const filtered = `${visible}
-      AND ($4::uuid IS NULL OR a.instance_id=$4)
-      AND ($5='' OR strpos(lower(a.name), lower($5))>0 OR strpos(lower(i.name), lower($5))>0)
-      AND ($6='all' OR ($6='live' AND a.online) OR ($6='draft' AND NOT a.online AND COALESCE(a.active_version,0)=0))`
+      AND ($5::uuid IS NULL OR a.instance_id=$5)
+      AND ($6='' OR strpos(lower(a.name), lower($6))>0 OR strpos(lower(i.name), lower($6))>0)
+      AND ($7='all' OR ($7='live' AND a.online) OR ($7='draft' AND NOT a.online AND COALESCE(a.active_version,0)=0))`
     const [results, spaces] = await Promise.all([
       this.pool.query(`
         WITH bounds AS (
-          SELECT count(*)::int AS total, LEAST($7::int, GREATEST(1, CEIL(count(*)::numeric / $8::int)::int)) AS page
+          SELECT count(*)::int AS total, LEAST($8::int, GREATEST(1, CEIL(count(*)::numeric / $9::int)::int)) AS page
           ${filtered}
         )
         SELECT bounds.total,bounds.page,result.*
         FROM bounds LEFT JOIN LATERAL (
           SELECT ${columns},a.created_at
           ${filtered} ${order}
-          LIMIT $8 OFFSET (bounds.page - 1) * $8
+          LIMIT $9 OFFSET (bounds.page - 1) * $9
         ) result ON true
         ORDER BY result.created_at DESC,result.id DESC`, [...viewer, instanceId, query, status, page, pageSize]),
       includeSpaces
@@ -142,15 +144,15 @@ export class LightAppStore {
     }
   }
 
-  async saveDraft(id, revision, files, operations) {
+  async saveDraft(id, revision, files, operations, libraries) {
     return (await this.pool.query(`
-      UPDATE light_apps SET draft=$3,revision=revision+1,
+      UPDATE light_apps SET draft=$3,revision=revision+1,libraries=COALESCE($5::text[],libraries),
         draft_operations=CASE WHEN $4::jsonb IS NULL THEN draft_operations
           WHEN $4::jsonb=operations THEN NULL ELSE $4::jsonb END
       WHERE id=$1 AND revision=$2 AND deleted_at IS NULL AND EXISTS (
         SELECT 1 FROM instances i WHERE i.id=light_apps.instance_id AND i.deleted_at IS NULL AND i.status<>'deleting'
       ) RETURNING revision,draft_operations IS NOT NULL AS "pendingCapabilities"`,
-    [id, revision, JSON.stringify(files), operations === undefined ? null : JSON.stringify(operations)])).rows[0]
+    [id, revision, JSON.stringify(files), operations === undefined ? null : JSON.stringify(operations), libraries ?? null])).rows[0]
   }
 
   async configure(id, operations, audience, revision, accessMode) {
@@ -173,8 +175,8 @@ export class LightAppStore {
         throw Object.assign(new Error('请先在访问与能力中确认空间登记的能力'), { status: 409 })
       }
       const { rows } = await client.query(`
-        INSERT INTO light_app_releases(app_id,version,files,operations,actor_id,access_mode)
-        SELECT id,(SELECT COALESCE(max(version),0)+1 FROM light_app_releases WHERE app_id=$1),draft,operations,$2,access_mode
+        INSERT INTO light_app_releases(app_id,version,files,operations,actor_id,access_mode,libraries)
+        SELECT id,(SELECT COALESCE(max(version),0)+1 FROM light_app_releases WHERE app_id=$1),draft,operations,$2,access_mode,libraries
         FROM light_apps WHERE id=$1 RETURNING version`, [id, actorId])
       const { version } = rows[0]
       await client.query('UPDATE light_apps SET active_version=$2,online=true,revision=revision+1 WHERE id=$1', [id, version])
@@ -190,7 +192,7 @@ export class LightAppStore {
 
   async release(id, version) {
     return (await this.pool.query(`
-      SELECT r.files,r.operations,r.access_mode FROM light_app_releases r
+      SELECT r.files,r.operations,r.access_mode,r.libraries FROM light_app_releases r
       JOIN light_apps a ON a.id=r.app_id
       WHERE r.app_id=$1 AND r.version=$2 AND a.deleted_at IS NULL`, [id, version])).rows[0]
   }

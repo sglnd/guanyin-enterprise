@@ -8,7 +8,7 @@ import { callLightAppMcp, lightAppSkillCatalog } from '../light-app-capabilities
 
 test('light app snapshots, non-member access, link access, workspace boundaries and immediate revocation', {
   skip: !process.env.TEST_DATABASE_URL,
-}, async () => {
+}, async t => {
   const schema = 'light_' + randomUUID().replaceAll('-', '')
   const db = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL, options: `-c search_path=${schema}` })
   const tenantId = randomUUID()
@@ -179,11 +179,56 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
     assert.equal(added.pendingCapabilities,true)
     assert.deepEqual((await apps.get(auto.id)).operations,{})
     assert.equal((await request(owner,'POST',autoPath+'/publish',{revision:2})).status,409)
-    const detail = await request(admin,'GET',autoPath)
-    assert.deepEqual(detail.operations,configure.operations)
-    assert.equal((await request(admin,'PUT',autoPath+'/config',
-      {...configure,revision:detail.revision,operations:detail.operations})).status,200)
-    assert.equal((await request(owner,'POST',autoPath+'/publish',{revision:3})).version,1)
+    await t.test('tenant app administrators can review and publish without gaining workspace or data access', async () => {
+      const manager = { ...outsider, appAdmin: true }
+      const foreign = { ...manager, tenantId: randomUUID() }
+      const transferredOwner = { ...owner, appAdmin: true, tenantId: foreign.tenantId }
+      const otherManager = { ...outsider, mcpAdmin: true, apiAdmin: true, knowledgeAdmin: true }
+      for (const unauthorized of [foreign, transferredOwner, otherManager]) {
+        const page = await listPage(unauthorized, { includeSpaces: 1 })
+        assert.equal(page.total, 0)
+        assert.deepEqual(page.filterSpaces, [])
+        assert.deepEqual(page.spaces, [])
+        assert.equal((await request(unauthorized, 'POST', '', { name: '新应用', instanceId: space.id })).status, 403)
+        assert.equal((await request(unauthorized, 'GET', autoPath)).status, 404)
+        assert.equal((await request(unauthorized, 'PUT', autoPath + '/config', configure)).status, 404)
+        assert.equal((await request(unauthorized, 'POST', autoPath + '/publish', { revision: 2 })).status, 404)
+      }
+      const globalAdmin = { ...admin, tenantId: foreign.tenantId }
+      assert.equal((await request(globalAdmin, 'GET', autoPath)).canConfigure, true)
+      assert.equal((await listPage(globalAdmin, { q: '空间登记应用' })).apps[0].canPublish, true)
+      const page = await listPage(manager, { q: '空间登记应用', status: 'draft', includeSpaces: 1 })
+      assert.equal(page.apps[0].id, auto.id)
+      assert.equal(page.apps[0].canPublish, true)
+      assert.equal(page.apps[0].canDevelop, false)
+      assert.deepEqual(page.spaces, [])
+      assert.equal(page.filterSpaces.length, 2)
+      assert.ok((await request(manager, 'GET', '')).apps.some(row => row.id === auto.id))
+
+      const detail = await request(manager, 'GET', autoPath)
+      assert.equal(detail.canConfigure, true)
+      assert.equal(detail.canPublish, true)
+      assert.equal(detail.canEnter, false)
+      assert.equal(detail.impersonation, false)
+      assert.equal(detail.canDelete, false)
+      assert.equal(detail.pendingCapabilities, true)
+      assert.deepEqual(detail.operations, configure.operations)
+      assert.equal((await request(manager, 'GET', autoPath + '/draft')).status, 200)
+      assert.equal((await request(manager, 'POST', '', { name: '新应用', instanceId: space.id })).status, 403)
+      assert.equal((await request(manager, 'GET', autoPath + '/development')).status, 403)
+      assert.equal((await request(manager, 'POST', autoPath + '/development', {})).status, 403)
+      assert.equal((await request(manager, 'PUT', autoPath + '/draft', draft)).status, 403)
+      assert.equal((await request(manager, 'DELETE', autoPath, { revision: 2 })).status, 403)
+      assert.equal((await request(manager, 'POST', autoPath + '/publish', { revision: 2 })).status, 409)
+      assert.equal((await request(manager, 'PUT', autoPath + '/config', { ...otherSpace, revision: 2 })).status, 403)
+      assert.equal((await request(manager, 'PUT', autoPath + '/config', { ...configure, revision: 2 })).status, 200)
+      assert.equal((await request(manager, 'POST', autoPath + '/publish', { revision: 3 })).version, 1)
+      assert.equal((await request(manager, 'POST', autoPath + '/invoke', invocation)).status, 403)
+      assert.equal((await request(manager, 'POST', autoPath + '/invoke', { ...invocation, preview: true, version: 4 })).status, 403)
+      assert.equal((await request(manager, 'POST', autoPath + '/offline')).status, 200)
+      assert.equal((await request(manager, 'POST', autoPath + '/activate', { version: 1 })).status, 200)
+      assert.equal((await request(outsider, 'POST', autoPath + '/offline')).status, 404)
+    })
     assert.deepEqual((await request(reader,'POST',autoPath+'/invoke',invocation)).result,['A'])
     const skillOperations = { 'skill-catalog': { kind:'skills',instanceId:space.id } }
     assert.equal(await apps.skillCatalogSession(created.id),sessionId)
@@ -203,10 +248,59 @@ test('light app snapshots, non-member access, link access, workspace boundaries 
     }, async id => { assert.equal(id, sessionId); return false })
     assert.deepEqual(await apps.development(created.id, owner.id), {sessionId: replaced, seeded: true})
 
+    await t.test('optional libraries are isolated per draft and per release, including legacy saves', async () => {
+      const files = { 'index.html': '<main>原应用</main>', 'app.js': 'const echarts = 1' }
+      const { id: appId } = await apps.create(space.id, '旧应用', files)
+      const path = '/' + appId
+      const tool = (name, args = {}) => lightAppSpaceTool(apps, space, 'light_app_' + name, { appId, ...args })
+      const draft = () => request(developer, 'GET', path + '/draft')
+      const live = () => request(owner, 'GET', path + '/content')
+      assert.equal((await request(owner, 'POST', path + '/publish', { revision: 1 })).version, 1)
+      const legacy = await live()
+      assert.deepEqual(legacy.files, files)
+      assert.equal('libraries' in legacy, false)
+      assert.equal('libraries' in await draft(), false)
+      const original = await tool('get_draft')
+      assert.deepEqual(original.libraries, [])
+      assert.match(original.guide, /保留/)
+      assert.ok(original.templates.includes('dashboard'))
+      assert.ok(original.availableLibraries.some(x => x.name === 'echarts'))
+      await assert.rejects(lightAppSpaceTool(apps, source, 'light_app_get_example', { appId, library: 'g6' }), /当前空间/)
+      const example = await tool('get_template', { template: 'dashboard' })
+      assert.deepEqual(await tool('get_draft'), original)
+      await assert.rejects(tool('save_draft', { revision: 2, files, libraries: ['unknown'] }), /内置组件/)
+      assert.equal((await request(developer, 'PUT', path + '/draft', { revision: 2, files, libraries: null })).status, 400)
+      assert.equal((await tool('save_draft', { revision: 2, ...example })).revision, 3)
+      const pinned = (await draft()).libraries
+      assert.deepEqual(pinned.map(x => x.name), ['echarts'])
+      assert.deepEqual((await tool('get_draft')).libraryVersions, { echarts: pinned[0].version })
+      assert.deepEqual(await live(), legacy)
+      assert.equal((await request(developer, 'PUT', path + '/draft', { revision: 3, files: example.files })).revision, 4)
+      assert.deepEqual((await draft()).libraries, pinned)
+      assert.equal((await tool('save_draft', { revision: 4, files: example.files })).revision, 5)
+      assert.deepEqual((await draft()).libraries, pinned)
+      assert.equal((await request(operator, 'POST', path + '/publish', { revision: 5 })).version, 2)
+      assert.deepEqual((await live()).libraries, pinned)
+      await assert.rejects(tool('save_draft', { revision: 5, files, libraries: [] }), /刷新/)
+      await tool('save_draft', { revision: 6, files, libraries: [] })
+      assert.equal('libraries' in await draft(), false)
+      assert.deepEqual((await live()).libraries, pinned)
+      assert.equal((await request(owner, 'POST', path + '/activate', { version: 1 })).status, 200)
+      assert.deepEqual(await live(), legacy)
+    })
+
     const personal = await request(developer, 'POST', '', { instanceId: space.id, name: '成员创建的草稿' })
     assert.equal(personal.status, 201)
     const personalPath = '/' + personal.id
-    assert.equal((await request(developer, 'GET', personalPath)).canDelete, false)
+    const creator = await request(developer, 'GET', personalPath)
+    assert.equal(creator.canDelete, false)
+    assert.equal(creator.canPublish, false)
+    assert.equal(creator.canConfigure, false)
+    assert.equal(creator.canEnter, true)
+    const preview = await request(developer, 'GET', personalPath + '/draft')
+    assert.equal(preview.status, 200)
+    assert.ok(preview.files['index.html'])
+    assert.equal((await request(developer, 'POST', personalPath + '/publish', { revision: 1 })).status, 403)
     assert.equal((await request(developer, 'DELETE', personalPath, { revision: 1 })).status, 403)
     assert.equal((await request(developer, 'DELETE', '/' + draftOnly.id, { revision: 1 })).status, 403)
     const operatorView = await request(operator, 'GET', personalPath)

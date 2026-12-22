@@ -153,7 +153,7 @@ function parseJson(text) {
   return JSON.parse(value)
 }
 
-export async function generateApiDraftWithAi(adapter, requirement, { signal } = {}) {
+export async function generateApiDraftWithAi(adapter, requirement, { signal, registerUsage } = {}) {
   const sessionId = (await adapter.createSession({ cwd: '/workspace' }, { signal })).sessionId
   const prompt = `你是观因平台的 API 设计助手。请把用户需求转换成一个可编辑的接口草稿建议。
 
@@ -171,7 +171,9 @@ ${String(requirement || '').trim()}`
   for await (const frame of adapter.follow(sessionId, { signal })) {
     if (!submitted && frame.type === 'snapshot') {
       submitted = true
-      await adapter.prompt({ sessionId, content: [{ type: 'text', text: prompt }] }, { signal })
+      const requestId = randomUUID()
+      await registerUsage?.(sessionId, requestId)
+      await adapter.prompt({ sessionId, requestId, content: [{ type: 'text', text: prompt }] }, { signal })
     }
     text += assistantText(frame)
     if (frame?.type === 'event' && frame.event?.type === 'turn/end') {

@@ -1,3 +1,6 @@
+import { libraryNames, libraryDetails, libraryCatalog, selectLibraries } from './light-app-libraries.mjs'
+import { developmentGuide, guideTools, readGuide, templates } from './light-app-guide.mjs'
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const operationName = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/
 const toolName = /^[A-Za-z0-9_.:-]{1,128}$/
@@ -152,21 +155,24 @@ async function normalizeOperations(platform, app, requested, probe) {
   return operations
 }
 
+const librarySchema = { type: 'array', items: { type: 'string', enum: libraryNames }, uniqueItems: true,
+  description: '可选。按需选择离线组件，省略时保留原依赖及版本，空数组表示移除全部。' }
+
 export const lightAppTools = [
   {
     name: 'light_app_list', description: '列出当前工作空间的轻应用草稿。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
-    name: 'light_app_get_draft', description: '读取应用草稿、已登记的 operations 和所属空间可用的 capabilities。将 files 写入返回的 workspacePath 后开发。',
+    name: 'light_app_get_draft', description: '读取应用草稿、模块开发规范、离线组件及模板、已登记的 operations 和所属空间可用的 capabilities。将 files 写入返回的 workspacePath 后开发。',
     inputSchema: { type: 'object', properties: { appId: { type: 'string' } }, required: ['appId'] },
   },
   {
-    name: 'light_app_save_draft', description: '将空间中开发的 HTML、CSS 和 JS 同步为轻应用草稿。使用最近读取的 revision。需要调用能力时，一起传入完整 operations，将代码中的 guanyin.call 操作名绑定到所属空间已发布的接口、工具或模型；省略 operations 保留原配置。由管理员确认授权后发布。',
+    name: 'light_app_save_draft', description: '将空间中开发的 HTML、CSS 和 JS 同步为轻应用草稿。使用最近读取的 revision。使用离线组件时提交 libraries 名称列表。需要调用能力时，一起传入完整 operations，将代码中的 guanyin.call 操作名绑定到所属空间已发布的接口、工具或模型；省略 operations 保留原配置。由管理员确认授权后发布。',
     inputSchema: {
       type: 'object', required: ['appId', 'revision', 'files'],
       properties: {
-        appId: { type: 'string' }, revision: { type: 'integer' },
+        appId: { type: 'string' }, revision: { type: 'integer' }, libraries: librarySchema,
         operations: { type: 'object', maxProperties: 10, additionalProperties: { type: 'object',
           required: ['kind', 'instanceId'], properties: {
             kind: { enum: ['mcp', 'model', 'skills', 'api'] }, instanceId: { type: 'string' },
@@ -179,26 +185,41 @@ export const lightAppTools = [
       },
     },
   },
+  ...guideTools,
 ]
 
 export async function lightAppSpaceTool(apps, instance, name, input, { platform, catalog, probe } = {}) {
   if (name === 'light_app_list') return { apps: await apps.forSpace(instance.id) }
   const app = validId(input.appId) && await apps.get(input.appId)
   if (!app || app.instance_id !== instance.id) fail(404, '当前空间没有该应用')
-  if (name === 'light_app_get_draft') return {
-    name: app.name, revision: app.revision, files: app.draft,
-    workspacePath: `/workspace/guanyin-apps/${app.id}`,
-    operations: app.draft_operations ?? app.operations,
-    capabilities: catalog ? await catalog(instance.id) : [],
+  if (guideTools.some(tool => tool.name === name)) return readGuide(name, input)
+  if (name === 'light_app_get_draft') {
+    const libraries = libraryDetails(app.libraries)
+    return {
+      guide: developmentGuide, availableLibraries: libraryCatalog, templates: Object.keys(templates),
+      libraries: libraries.map(lib => lib.name),
+      libraryVersions: Object.fromEntries(libraries.map(lib => [lib.name, lib.version])),
+      name: app.name, revision: app.revision, files: app.draft,
+      workspacePath: `/workspace/guanyin-apps/${app.id}`,
+      operations: app.draft_operations ?? app.operations,
+      capabilities: catalog ? await catalog(instance.id) : [],
+    }
   }
+  if (name !== 'light_app_save_draft') fail(400, '不支持的轻应用工具')
+  const libraries = selectLibraries(input.libraries, app.libraries)
   const revision = validRevision(input.revision)
   if (revision !== app.revision) conflict()
   const files = lightAppFiles(input.files)
   const operations = input.operations === undefined
     ? undefined : await normalizeOperations(platform, app, input.operations, probe)
-  const saved = await apps.saveDraft(app.id, revision, files, operations)
+  const saved = await apps.saveDraft(app.id, revision, files, operations, libraries)
   if (!saved) conflict()
   return saved
+}
+
+// Leave legacy responses unchanged, including their three-file payload.
+function runtimeLibraries(row) {
+  return row.libraries?.length ? { libraries: libraryDetails(row.libraries) } : {}
 }
 
 export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, invoke, startDevelopment }) {
@@ -206,13 +227,16 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
   const limit = new Map()
 
   async function roles(user, app) {
-    if (!user) return { audience: false, develop: false }
-    const admin = user.role === 'platform_admin'
+    const admin = user?.role === 'platform_admin'
+    const sameTenant = user?.tenantId === app.tenant_id
+    if (!user || (!admin && !sameTenant)) return { audience: false, manage: false }
     const member = await platform.instanceOwnedByUser(app.instance_id, user.id)
-    const audience = user.tenantId === app.tenant_id && app.audience.includes(user.id)
+    const configure = admin || user.appAdmin === true
+    const develop = admin || Boolean(member)
     return {
-      admin, audience, enter: admin || Boolean(member), impersonation: admin && !member, develop: admin || Boolean(member),
-      publish: admin || ['owner', 'operator'].includes(member?.accessRole),
+      admin, configure, develop, manage: configure || develop,
+      audience: sameTenant && app.audience.includes(user.id), impersonation: admin && !member,
+      publish: configure || ['owner', 'operator'].includes(member?.accessRole),
       remove: admin || member?.accessRole === 'owner',
     }
   }
@@ -270,7 +294,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
     let linkAccess = false
     if (preview === true) {
       if (!user) fail(401, '请先登录')
-      if (!access.develop) fail(403, '没有草稿预览权限')
+      if (!access.manage) fail(403, '没有草稿预览权限')
       if (app.access_mode !== 'link' && !access.audience) fail(403, '当前账号未获能力调用授权')
       if (version !== app.revision) fail(409, '草稿配置已更新，请刷新页面')
       target = Object.hasOwn(app.operations, operation) && app.operations[operation]
@@ -314,7 +338,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
     const record = await apps.apiRun(app.id, runId, token)
     if (!record || (record.actorId && record.actorId !== user?.id)) fail(404, '任务不存在或未授权')
     if (record.version === 0) {
-      if (!access.develop || (app.access_mode !== 'link' && !access.audience)) fail(404, '任务不存在或未授权')
+      if (!access.manage || (app.access_mode !== 'link' && !access.audience)) fail(404, '任务不存在或未授权')
     } else {
       const release = app.online && await apps.release(app.id, app.active_version)
       if (!release || (!access.audience && !isLinkAccess(app, release)) ||
@@ -371,7 +395,8 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
         ])
         if (!includeSpaces) return sendJson(res, 200, listing)
         const access = new Set(own.map(space => space.id))
-        const spaces = user.role === 'platform_admin' ? await platform.listAllInstances() : own
+        const spaces = user.role === 'platform_admin'
+          ? await platform.listAllInstances() : own.filter(space => space.tenantId === user.tenantId)
         return sendJson(res, 200, {
           ...(paginated ? listing : { apps: listing }),
           spaces: spaces.filter(s => s.status !== 'deleting').map(({ id, name }) => ({ id, name, impersonation: !access.has(id) })),
@@ -382,7 +407,7 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
         if (!validId(instanceId) || typeof name !== 'string' || !name.trim() || name.trim().length > 80) fail(400, '请选择空间并填写应用名称')
         const member = user.role === 'platform_admin'
           ? await platform.instanceById(instanceId) : await platform.instanceOwnedByUser(instanceId, user.id)
-        if (!member) fail(403, '没有空间开发权限')
+        if (!member || (user.role !== 'platform_admin' && member.tenantId !== user.tenantId)) fail(403, '没有空间开发权限')
         const row = await apps.create(instanceId, name.trim(), starter)
         if (!row) fail(409, '空间不可用或应用数量已达 20 个')
         return sendJson(res, 201, row)
@@ -398,14 +423,18 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
         const release = await apps.release(app.id, app.active_version)
         if (!isLinkAccess(app, release)) {
           if (!user) fail(401, '请先登录')
-          if (!access.audience && !access.develop) fail(404, '应用不存在或未授权')
+          if (!access.audience && !access.manage) fail(404, '应用不存在或未授权')
         }
         if (!release) fail(404, '发布版本不存在')
-        return sendJson(res, 200, { name: app.name, files: release.files, version: app.active_version })
+        return sendJson(res, 200, { name: app.name, files: release.files, version: app.active_version, ...runtimeLibraries(release) })
       }
       if (action === 'invoke' && method === 'POST') return await call(req, res, app, user, access)
       if (action === 'run-status' && method === 'POST') return await runStatus(req, res, app, user, access)
-      if (!access.develop) fail(404, '应用不存在或未授权')
+      if (!access.manage) fail(404, '应用不存在或未授权')
+      // Reviewing an application never grants access to its workspace or permission to edit files.
+      if (!access.develop && (action === 'development' || (action === 'draft' && method === 'PUT'))) {
+        fail(403, '没有空间开发权限')
+      }
       if (action === 'development' && method === 'GET') {
         const development = await apps.development(app.id, user.id)
         return sendJson(res, 200, { sessionId: development?.sessionId || null, ready: development?.seeded === true })
@@ -419,17 +448,17 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
         return sendJson(res, 200, result)
       }
       if (action === 'draft' && method === 'GET') {
-        return sendJson(res, 200, { name: app.name, files: app.draft, version: app.revision })
+        return sendJson(res, 200, { name: app.name, files: app.draft, version: app.revision, ...runtimeLibraries(app) })
       }
       if (!action && method === 'GET') {
         return sendJson(res, 200, {
           id: app.id, name: app.name, instanceId: app.instance_id, spaceName: app.space_name,
           revision: app.revision, online: app.online, version: app.active_version,
-          accessMode: app.access_mode,
-          canPublish: access.publish, canDelete: access.remove, canConfigure: access.admin, canEnter: access.enter, impersonation: access.impersonation,
+          accessMode: app.access_mode, ...runtimeLibraries(app),
+          canPublish: access.publish, canDelete: access.remove, canConfigure: access.configure, canEnter: access.develop, impersonation: access.impersonation,
           pendingCapabilities: app.draft_operations !== null,
-          operations: access.admin ? app.draft_operations ?? app.operations : Object.keys(app.draft_operations ?? app.operations),
-          ...(access.admin && { audience: app.audience, ...await targets(app.instance_id, app.tenant_id) }),
+          operations: access.configure ? app.draft_operations ?? app.operations : Object.keys(app.draft_operations ?? app.operations),
+          ...(access.configure && { audience: app.audience, ...await targets(app.instance_id, app.tenant_id) }),
           releases: await apps.releases(app.id), calls: access.publish ? await apps.calls(app.id) : [],
         })
       }
@@ -439,12 +468,13 @@ export function lightAppsHttp({ apps, platform, bodyJson, sendJson, targets, inv
         return sendJson(res, 200, { ok: true })
       }
       if (action === 'draft' && method === 'PUT') {
-        const { files, revision } = await bodyJson(req)
-        const result = await apps.saveDraft(app.id, validRevision(revision), lightAppFiles(files))
+        const { files, revision, libraries } = await bodyJson(req)
+        const result = await apps.saveDraft(app.id, validRevision(revision), lightAppFiles(files), undefined,
+          selectLibraries(libraries, app.libraries))
         if (!result) conflict()
         return sendJson(res, 200, result)
       }
-      if (action === 'config' && method === 'PUT' && access.admin) {
+      if (action === 'config' && method === 'PUT' && access.configure) {
         const value = await bodyJson(req)
         const { operations, audience, accessMode } = await configuration(app, value)
         const result = await apps.configure(app.id, operations, audience, validRevision(value.revision), accessMode)

@@ -53,7 +53,24 @@ async function waitForRun(run) {
   return run.output
 }
 
-function initApp(data) {
+async function loadLibraries(libraries) {
+  return Promise.all(libraries.map(async ({ key, global, integrity }) => {
+    if (!/^[a-z0-9]+@[0-9.]+-[a-f0-9]{16}$/.test(key) || !/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity)) {
+      throw new Error('离线组件声明无效')
+    }
+    try {
+      const response = await fetch('/app-libs/' + key, { integrity, credentials: 'omit', redirect: 'error', mode: 'same-origin' })
+      if (!response.ok) throw new Error()
+      const data = await response.json()
+      if (data.global !== global || typeof data.js !== 'string' || typeof data.css !== 'string') throw new Error()
+      return { global, js: data.js, css: data.css }
+    } catch {
+      throw new Error('离线组件 ' + key + ' 加载失败，请核对控制台版本与资源完整性')
+    }
+  }))
+}
+
+function initApp(data, libraries) {
   document.title = data.name
   frame.title = data.name
   const nonce = randomKey()
@@ -131,6 +148,24 @@ function initApp(data) {
     status: runId => ask('status', { runId }),
     latest: operation => ask('latest', { operation })
   }) });
+  ${libraries.length ? `for (const lib of ${scriptValue(libraries)}) {
+    if (lib.css) {
+      const sheet = document.createElement('style');
+      sheet.textContent = lib.css;
+      document.head.append(sheet);
+    }
+    const source = document.createElement('script');
+    source.nonce = ${scriptValue(nonce)};
+    source.textContent = lib.js;
+    document.head.append(source);
+    source.remove();
+    if (!window[lib.global]) {
+      document.addEventListener('DOMContentLoaded', () => {
+        document.body.textContent = '离线组件初始化失败：' + lib.global;
+      }, {once:true});
+      return;
+    }
+  }` : ''}
   const css = document.createElement('style');
   css.textContent = ${scriptValue(style)};
   document.head.append(css);
@@ -156,7 +191,7 @@ try {
     }
     throw new Error(data.error)
   }
-  initApp(data)
+  initApp(data, data.libraries?.length ? await loadLibraries(data.libraries) : [])
 } catch (error) {
   status.textContent = error.message || '暂时无法打开应用'
 }

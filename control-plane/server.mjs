@@ -1,3 +1,5 @@
+import { serveLibrary } from './light-app-libraries.mjs'
+import { persistUsage } from './usage.mjs'
 import { appRunTokenHash } from './light-app-store.mjs'
 import { lightAppsHttp, lightAppSpaceTool, lightAppTools, lightAppDevelopmentFailure } from './light-apps.mjs'
 import { callLightAppMcp, lightAppSkillCatalog } from './light-app-capabilities.mjs'
@@ -134,7 +136,7 @@ function mcpInput(input, updating = false) {
   return { allowedTools: [...new Set(allowedTools)], maxConcurrency, requestsPerMinute, name, serverName, description, transport: 'streamable-http', url, headers, enabled: input.enabled === true || input.enabled === 'true' }
 }
 
-function publicUser(user) { return { id: user.id, knowledgeEnabled: KNOWLEDGE_ENABLED, mustChangePassword: requiresPasswordChange(user), username: user.username, displayName: user.displayName, role: user.role, mcpAdmin: user.mcpAdmin, apiAdmin: user.apiAdmin, knowledgeAdmin: user.knowledgeAdmin, tenantId: user.tenantId, tenantName: user.tenantName, enabled: user.enabled } }
+function publicUser(user) { return { id: user.id, knowledgeEnabled: KNOWLEDGE_ENABLED, mustChangePassword: requiresPasswordChange(user), username: user.username, displayName: user.displayName, role: user.role, mcpAdmin: user.mcpAdmin, apiAdmin: user.apiAdmin, knowledgeAdmin: user.knowledgeAdmin, appAdmin: user.appAdmin, tenantId: user.tenantId, tenantName: user.tenantName, enabled: user.enabled } }
 
 function clientIp(req) {
   return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim().slice(0, 64)
@@ -795,6 +797,7 @@ async function startLightAppDevelopment({ req, user, app, requirement }) {
         '开发需求：',
         draft.requirement,
         '',
+        '遵守 light_app_get_draft 返回的模块开发规范 guide。原有应用默认保留界面、交互和依赖，不要主动重构。新增图表、拓扑等需求可按需查阅 light_app_get_reference、light_app_get_example 和 light_app_get_template，按名称声明 libraries，不使用公网资源。',
         '已发布接口的耗时操作优先使用 guanyin.start(操作名, 参数) 提交任务，再用 guanyin.status(runId) 查询状态，展示排队、运行和最终结果。页面重新打开时，用 guanyin.latest(操作名) 找回最近任务后继续查询。提交被拒绝时显示提示，由用户决定是否重试。',
         '请先调用 light_app_get_draft 获取最新草稿、revision 和 workspacePath。在该项目目录维护 index.html、style.css 和 app.js，保留仍适用的已有功能。从 capabilities 选择所属空间的能力，用 guanyin.call(操作名, 参数) 调用。完成后调用 light_app_save_draft 同步 files、revision 和完整 operations 映射。没有改变能力时可以省略 operations。',
       ].join('\n')
@@ -883,7 +886,8 @@ const handleLightApp = lightAppsHttp({
   invoke: async (target, source, input, context) => {
     if (target.kind === 'mcp') return lightAppMcp(target, source, { input })
     if (target.kind === 'api') return invokePublishedAppApi(target, source, input, context)
-    if (target.kind !== 'skills') return lightModels.lightApp(target, input)
+    if (target.kind !== 'skills') return lightModels.lightApp(target, input, event =>
+      persistUsage(() => store.recordLightAppUsage(source, context.callId, event), context.callId))
     const sessionId = await store.lightApps.skillCatalogSession(context.appId)
     if (!sessionId) throw Object.assign(new Error('请先创建这个应用的空间开发会话'), { status: 400 })
     const adapter = await adapterForRun({ instanceId: source.id, instanceSlug: source.slug })
@@ -953,7 +957,10 @@ async function api(req, res, path) {
     try {
       await ensureApiInstanceReady({ instanceId: instance.id })
       const adapter = createDshAdapter({ instance, token: await instanceExtensionToken(instance), namespace: NAMESPACE })
-      const suggestion = await generateApiDraftWithAi(adapter, requirement, { signal: controller.signal })
+      const suggestion = await generateApiDraftWithAi(adapter, requirement, {
+        signal: controller.signal,
+        registerUsage: (sessionId, requestId) => store.registerBuilderUsage(instance, user, sessionId, requestId),
+      })
       await audit({ actorUserId: user.id, action: 'api_definition_ai_generate', targetInstanceId: instance.id,
         details: { source: 'console-ai-helper', ip: clientIp(req) } })
       return sendJson(res, 200, { suggestion })
@@ -1502,8 +1509,16 @@ async function api(req, res, path) {
     const role = input.role === 'tenant_admin' ? 'tenant_admin' : 'member'
     const displayName = String(input.displayName || '').trim()
     if (!displayName || !await store.tenantExists(input.tenantId)) return sendJson(res, 400, { error: '用户名称或租户无效' })
-    const updated = await store.updateUser(target.id, { displayName, role, tenantId: input.tenantId, enabled: input.enabled === true || input.enabled === 'true', mcpAdmin: input.mcpAdmin === true || input.mcpAdmin === 'true', apiAdmin: input.apiAdmin === true || input.apiAdmin === 'true', knowledgeAdmin: input.knowledgeAdmin === true || input.knowledgeAdmin === 'true' })
-    await audit({ actorUserId: user.id, action: 'user_update', targetUserId: target.id, details: { before: { displayName: target.displayName, role: target.role, tenantId: target.tenantId, enabled: target.enabled, mcpAdmin: target.mcpAdmin, apiAdmin: target.apiAdmin, knowledgeAdmin: target.knowledgeAdmin }, after: { displayName: updated.displayName, role: updated.role, tenantId: updated.tenantId, enabled: updated.enabled, mcpAdmin: updated.mcpAdmin, apiAdmin: updated.apiAdmin, knowledgeAdmin: updated.knowledgeAdmin }, ip: clientIp(req) } })
+    const checked = value => value === true || value === 'true'
+    const updated = await store.updateUser(target.id, {
+      displayName, role, tenantId: input.tenantId, enabled: checked(input.enabled),
+      mcpAdmin: checked(input.mcpAdmin), apiAdmin: checked(input.apiAdmin), knowledgeAdmin: checked(input.knowledgeAdmin),
+      appAdmin: input.appAdmin === undefined ? undefined : checked(input.appAdmin),
+    })
+    const profile = ({ displayName, role, tenantId, enabled, mcpAdmin, apiAdmin, knowledgeAdmin, appAdmin }) =>
+      ({ displayName, role, tenantId, enabled, mcpAdmin, apiAdmin, knowledgeAdmin, appAdmin })
+    await audit({ actorUserId: user.id, action: 'user_update', targetUserId: target.id,
+      details: { before: profile(target), after: profile(updated), ip: clientIp(req) } })
     return sendJson(res, 200, { user: publicUser(updated) })
   }
   const resetPassword = path.match(/^\/api\/admin\/users\/([^/]+)\/reset-password$/)
@@ -1616,6 +1631,7 @@ const server = http.createServer(async (req, res) => {
         'referrer-policy': 'no-referrer',
       })
     }
+    if (path.startsWith('/app-libs/')) return await serveLibrary(req, res, path.slice('/app-libs/'.length))
     if (path === '/app-light-view.html' || path === '/app-light-workspace.html') return sendJson(res, 404, { error: 'Not found' })
     if (path.startsWith('/__guanyin/models')) return sendJson(res,404,{error:'Not found'})
     if (path === '/healthz') return sendJson(res, 200, { ok: true })

@@ -10,9 +10,10 @@ test('0.2.1 attributes each exact request and never charges a schedule to the pr
   const before = process.env.DSH_HOME
   const home = await mkdtemp(join(tmpdir(), 'gy021-usage-'))
   process.env.DSH_HOME = home
-  let hook, dispose
+  const hooks = {}
+  let dispose
   const ctx = {
-    on(name, callback) { assert.equal(name, 'llm/stream'); hook = callback },
+    on(name, callback) { hooks[name] = callback },
     effect(callback) { dispose = callback() },
     logger: { warn() {} },
   }
@@ -23,8 +24,17 @@ test('0.2.1 attributes each exact request and never charges a schedule to the pr
     installUsage(ctx)
     const human = id => ({ role: 'user', source: { kind: 'user', rpcId: id } })
     async function* stream() { yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 } }; yield { type: 'finish', reason: { kind: 'stop' } } }
-    for (const messages of [[human('request-a')], [human('request-a'), human('request-b'), { role: 'user', source: { kind: 'time-context' } }], [human('request-b'), { role: 'user', source: { kind: 'schedule' } }]]) {
-      for await (const chunk of hook({ sessionId: 's', provider: 'p', model: 'm', messages }, stream)) {}
+    const history = []
+    const turns = [
+      [human('request-a')],
+      [human('request-b'), { role: 'user', source: { kind: 'time-context' } }],
+      [{ role: 'user', source: { kind: 'schedule' } }],
+    ]
+    for (const [turn, messages] of turns.entries()) {
+      const signal = new AbortController().signal
+      hooks['agent/pre-step']({ agent: { session: { id: 's' } }, signal, turn, messages }, () => true)
+      history.push(...messages)
+      for await (const chunk of hooks['llm/stream']({ sessionId: 's', provider: 'p', model: 'm', signal, messages: history }, stream)) {}
     }
     const dir = join(home, 'guanyin-usage/pending')
     const events = await Promise.all((await readdir(dir)).filter(n => n.endsWith('.json')).map(async n => JSON.parse(await readFile(join(dir, n), 'utf8'))))

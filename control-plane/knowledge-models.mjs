@@ -1,3 +1,4 @@
+import { managedProviderId } from "./model-registry.mjs";
 import { generationPolicy } from "./knowledge-processing.mjs";
 import { KnowledgeError } from "./knowledge.mjs";
 const requestTimeout = 120_000;
@@ -5,6 +6,21 @@ const modelTimeout = (milliseconds) => new KnowledgeError(
   502,
   `模型服务请求超时（${Math.round(milliseconds / 1000)} 秒），原文已保留，可稍后重试`,
 );
+
+// OpenAI-compatible prompt_tokens includes cached tokens. Do not add cache hits twice.
+export function completionUsage(raw) {
+  const count = v => Number.isSafeInteger(v) && v >= 0 ? v : null
+  const inputTokens = count(raw?.prompt_tokens)
+  const outputTokens = count(raw?.completion_tokens)
+  const totalTokens = count(raw?.total_tokens) ??
+    (inputTokens !== null && outputTokens !== null ? count(inputTokens + outputTokens) : null)
+  const cacheReadTokens = count(raw?.prompt_tokens_details?.cached_tokens) ?? count(raw?.prompt_cache_hit_tokens)
+  const cacheWriteTokens = count(raw?.cache_creation_input_tokens)
+  if (![inputTokens, outputTokens, totalTokens, cacheReadTokens, cacheWriteTokens].some(v => v > 0)) {
+    return { quality: 'unknown' }
+  }
+  return { inputTokens, outputTokens, totalTokens, cacheReadTokens, cacheWriteTokens, quality: 'reported' }
+}
 
 export function knowledgeModels(providerFor) {
   const resolve = async (cfg, kind) => {
@@ -19,6 +35,8 @@ export function knowledgeModels(providerFor) {
         "所选模型已从模型管理中移除，请重新选择知识模型",
       );
     return {
+      recordUsage: cfg.recordUsage,
+      provider: provider.code ? managedProviderId(provider.code) : cfg[`${kind}Provider`],
       url: provider.config.baseURL.replace(/\/$/, ""),
       key: provider.apiKey,
       authenticated: provider.config.authMode !== "none",
@@ -34,7 +52,22 @@ export function knowledgeModels(providerFor) {
           : "max_tokens",
     };
   };
-  const post = async (route, path, body, timeout = requestTimeout, displayedTimeout = timeout) => {
+  const post = async (route, path, ...args) => {
+    if (!route.recordUsage) return requestModel(route, path, ...args);
+    const started = Date.now();
+    let output, result = "error";
+    try {
+      output = await requestModel(route, path, ...args);
+      result = "success";
+      return output;
+    } finally {
+      await route.recordUsage({
+        provider: route.provider, model: route.model, occurredAt: new Date(started).toISOString(),
+        result, durationMs: Math.max(0, Date.now() - started), ...completionUsage(output?.usage),
+      });
+    }
+  };
+  const requestModel = async (route, path, body, timeout = requestTimeout, displayedTimeout = timeout) => {
     const signal = AbortSignal.timeout(timeout);
     const r = await fetch(route.url + path, {
       method: "POST",
@@ -72,19 +105,29 @@ export function knowledgeModels(providerFor) {
     }
   };
   return {
-    async lightApp(target, input) {
+    async lightApp(target, input, recordUsage) {
       const route = await resolve({ chatProvider: target.providerId, chatModel: target.model }, 'chat');
-      const output = await post(route, '/chat/completions', {
-        model: route.model,
-        [route.tokenField]: Math.min(route.maxOutput, 2048),
-        messages: [
-          { role: 'system', content: target.instruction },
-          { role: 'user', content: JSON.stringify(input) },
-        ],
-      }, 25000);
-      const text = output.choices?.[0]?.message?.content;
-      if (typeof text !== 'string' || text.length > 16000) throw new Error('模型返回无效');
-      return { text };
+      const started = Date.now()
+      let output, result = 'error'
+      try {
+        output = await post(route, '/chat/completions', {
+          model: route.model,
+          [route.tokenField]: Math.min(route.maxOutput, 2048),
+          messages: [
+            { role: 'system', content: target.instruction },
+            { role: 'user', content: JSON.stringify(input) },
+          ],
+        }, 25000);
+        const text = output.choices?.[0]?.message?.content;
+        if (typeof text !== 'string' || text.length > 16000) throw new Error('模型返回无效');
+        result = 'success'
+        return { text };
+      } finally {
+        await recordUsage?.({
+          provider: route.provider, model: route.model, occurredAt: new Date(started).toISOString(),
+          result, durationMs: Math.max(0, Date.now() - started), ...completionUsage(output?.usage),
+        })
+      }
     },
     async status(cfg, probe = false) {
       const entries = await Promise.all(

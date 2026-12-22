@@ -12,7 +12,7 @@ let stopping = false;
 async function provider(id) {
   const p = (
     await pool.query(
-      "SELECT id,config,enabled FROM model_providers WHERE id=$1",
+      "SELECT id,code,config,enabled FROM model_providers WHERE id=$1",
       [id],
     )
   ).rows[0];

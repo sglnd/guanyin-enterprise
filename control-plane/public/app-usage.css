@@ -23,7 +23,7 @@ body.usage-active{--usage-ink:#0f172a;--usage-muted:#64748b;--usage-line:#e2e8f0
 .usage-search{flex:1;min-width:190px}.usage-filter-actions{display:flex;align-items:center;gap:4px;height:36px}
 #usage-view .usage-filter-actions button{padding:9px 12px;font-size:12px}.usage-ghost{background:transparent;color:#64748b}
 .usage-filter-hint{font-size:11px;color:#64748b;margin:12px 0 0;line-height:1.7}
-.usage-advanced{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-top:15px;padding-top:15px;border-top:1px solid #eef2f6}
+.usage-advanced{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:15px;padding-top:15px;border-top:1px solid #eef2f6}
 .usage-message{font-size:12px;color:#64748b;margin:12px 2px;min-height:18px}.usage-message.is-error{color:#b91c1c}
 .usage-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:20px}
 .usage-metric{padding:18px 16px;min-width:0;display:flex;flex-direction:column;min-height:176px}
@@ -54,3 +54,9 @@ body.usage-active{--usage-ink:#0f172a;--usage-muted:#64748b;--usage-line:#e2e8f0
 @media(min-width:801px) and (max-width:1250px){.usage-filter-main{flex-wrap:wrap}.usage-dimension,.usage-provider{min-width:120px}.usage-filter-actions{margin-left:0}.usage-date-range input{width:126px}}
 /* Narrow desktop windows retain the table and horizontal scrolling. */
 @media(max-width:800px){.usage-active .content{padding:20px 18px 40px}.usage-active .topbar{padding-inline:18px}.usage-filter-main{flex-wrap:wrap}.usage-date-range{flex-basis:100%}.usage-dimension,.usage-provider{flex:1;min-width:140px}.usage-filter-actions{flex-wrap:wrap;margin-left:0}.usage-advanced{grid-template-columns:repeat(2,minmax(0,1fr))}.usage-table-tools{width:100%}.usage-table-search{width:100%}.usage-table-toolbar{align-items:flex-start}.usage-pagination{flex-wrap:wrap}.usage-page-controls{margin-left:auto}}
+
+#usage-view .usage-tabs{flex-wrap:wrap}
+#usage-view .usage-identity small{white-space:normal;overflow-wrap:anywhere}
+
+#usage-unattributed:not(.hidden){display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 16px;margin:0 0 16px;background:#fffbeb;color:#92400e;border:1px solid #fde68a;border-radius:10px;font-size:13px}
+#usage-unattributed button[hidden]{display:none}

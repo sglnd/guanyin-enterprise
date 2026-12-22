@@ -24,22 +24,58 @@ export async function* meterStream(options,next,save,actor=null,clock=Date.now){
   }
   if(!finished)result=options.signal?.aborted?'cancelled':'success'
  }catch(error){result=options.signal?.aborted?'cancelled':'error';throw error}
- finally{try{await save({id,occurredAt:new Date(started).toISOString(),sessionId:options.sessionId||'',provider:options.provider||'unknown',model:options.model||'unknown',userId:actor?.userId||null,requestId:actor?.requestId||'',source:options.purpose||actor?.source||'unknown',...usageCounts(usage),durationMs:Math.max(0,clock()-started),result})}catch{}}
+ finally{try{await save({id,occurredAt:new Date(started).toISOString(),sessionId:options.sessionId||'',provider:options.provider||'unknown',model:options.model||'unknown',userId:actor?.userId||null,requestId:actor?.requestId||'',source:options.purpose||actor?.source||'unknown',reason:actor?.reason,...usageCounts(usage),durationMs:Math.max(0,clock()-started),result})}catch{}}
 }
+const triggers = new Set(['user','schedule','agent-message','team-message','webhook'])
+
+function messageActor(sessionId, source) {
+  if (!source) return { source:'unknown', reason:'no_origin' }
+  if (source.kind !== 'user') return { source:source.kind === 'agent-message' ? 'subagent' : source.kind }
+  const requestId = source.rpcId
+  if (!requestId) return { source:'unknown', reason:'missing_request' }
+  try {
+    const actor = JSON.parse(readFileSync(actorPath(sessionId,requestId),'utf8'))
+    return { source:actor.source, userId:actor.userId, requestId }
+  } catch {
+    // The control plane can still verify an exact dispatch or audited prompt.
+    return { source:'unknown', reason:'missing_actor', requestId }
+  }
+}
+
+// rc.3 uses a single abort signal through pre-step, overflow retries, automatic
+// compaction and continuation. A new turn gets its own signal. Never cache by
+// session alone: the next turn can belong to someone else or to a scheduler.
+export function installTurnOrigins(ctx) {
+  const turns = new WeakMap()
+  ctx.on('agent/pre-step', ({agent,turn,signal,messages},next) => {
+    const sessionId = agent?.session?.id
+    if (typeof signal === 'object' && signal && sessionId) {
+      const previous = turns.get(signal)
+      const sources = (messages || []).map(m => m.source).filter(source => triggers.has(source?.kind))
+      const sameTurn = previous && previous.sessionId === sessionId && previous.turn === turn
+      if (sources.length || !sameTurn) {
+        const actor = sources.length > 1 ? {source:'unknown',reason:'ambiguous'} : messageActor(sessionId,sources[0])
+        turns.set(signal,{sessionId,turn,actor})
+      }
+    }
+    return next()
+  }, { global:true, prepend:true })
+  return options => {
+    // Auxiliary requests (e.g. title generation) do not inherit the last speaker.
+    if (options.purpose && options.purpose !== 'compaction') return null
+    const active = turns.get(options.signal)
+    if (active) return active.sessionId === options.sessionId ? active.actor : {source:'unknown',reason:'session_mismatch'}
+    if (options.purpose === 'compaction') return null
+    // Rendered history can end with an unrelated user's request.
+    return {source:'unknown',reason:'no_origin'}
+  }
+}
+
 export function installUsage(ctx){
  const root=usageRoot(),pending=join(root,'pending');let stopped=false,busy=false
  const save=async event=>{try{await mkdir(pending,{recursive:true});const temp=join(pending,event.id+'.tmp');await writeFile(temp,JSON.stringify(event),{flag:'wx',mode:0o600});await rename(temp,join(pending,event.id+'.json'))}catch(error){ctx.logger?.warn('用量明细落盘失败，请检查空间存储');throw error}}
- ctx.on('llm/stream',(options,next)=>{
-  let actor=null
-  try{
-   // Use this exact model request's provenance, not the last human in the
-   // session: schedules and delegated work may run long after that prompt.
-   const source=[...(options.messages||[])].reverse().find(m=>['user','schedule','agent-message','team-message','webhook'].includes(m.source?.kind))?.source
-   if(source?.kind==='user'&&source.rpcId)actor={...JSON.parse(readFileSync(actorPath(options.sessionId,source.rpcId),'utf8')),requestId:source.rpcId}
-   else actor={source:source?.kind==='schedule'?'schedule':source?.kind==='agent-message'?'subagent':'unknown'}
-  }catch{}
-  return meterStream(options,next,save,actor)
- },{global:true,prepend:true})
+ const resolveActor=installTurnOrigins(ctx)
+ ctx.on('llm/stream',(options,next)=>meterStream(options,next,save,resolveActor(options)),{global:true,prepend:true})
  const flush=async()=>{
   if(busy||stopped)return;busy=true
   try{
@@ -53,7 +89,8 @@ export function installUsage(ctx){
     const path=join(pending,file);let event
     try{event=JSON.parse(await readFile(path,'utf8'))}catch{ctx.logger?.warn('发现损坏的用量文件，已隔离');await rename(path,path+'.invalid');continue}
     if(new Date(event.occurredAt)<cutoff){await unlink(path);continue}
-    if(batch.length<100)batch.push({path,event})
+    batch.push({path,event})
+    if(batch.length>=100)break
    }
    if(batch.length&&process.env.GUANYIN_USAGE_URL&&process.env.DSH_EXT_TOKEN){
     const response=await fetch(process.env.GUANYIN_USAGE_URL,{method:'POST',headers:{'content-type':'application/json','x-guanyin-token':process.env.DSH_EXT_TOKEN},body:JSON.stringify({events:batch.map(x=>x.event)}),signal:AbortSignal.timeout(10000),redirect:'error'})

@@ -1,0 +1,62 @@
+{
+  "current": {
+    "echarts": "echarts@6.0.0-978b7f6b0e5db5dc",
+    "three": "three@0.180.0-cf2037673e57d9dc",
+    "g6": "g6@5.0.49-b0cd4249e401c084",
+    "tabulator": "tabulator@6.3.1-916cd9aa8bf41de6",
+    "dayjs": "dayjs@1.11.13-43089b0559103e3c",
+    "lucide": "lucide@0.468.0-6b0d4d083de20951",
+    "gridstack": "gridstack@12.3.3-8bace29b8058f293",
+    "exceljs": "exceljs@4.4.0-b5157a731d8c08f9"
+  },
+  "assets": {
+    "echarts@6.0.0-978b7f6b0e5db5dc": {
+      "name": "echarts",
+      "global": "echarts",
+      "version": "6.0.0",
+      "integrity": "sha256-l4t/aw5dtdz4WkeIf0vNeuBEwIyVH08BYnu8FNeMG5Y="
+    },
+    "three@0.180.0-cf2037673e57d9dc": {
+      "name": "three",
+      "global": "THREE",
+      "version": "0.180.0",
+      "integrity": "sha256-zyA3Zz5X2dx++CfUTAeyqa5rH6qnxra7MbzeqWEFYXE="
+    },
+    "g6@5.0.49-b0cd4249e401c084": {
+      "name": "g6",
+      "global": "G6",
+      "version": "5.0.49",
+      "integrity": "sha256-sM1CSeQBwIRClwmAWdrrR9H5cWfelwDjjluMvPVjEDQ="
+    },
+    "tabulator@6.3.1-916cd9aa8bf41de6": {
+      "name": "tabulator",
+      "global": "Tabulator",
+      "version": "6.3.1",
+      "integrity": "sha256-kWzZqov0HeZauhIq5q2fSebJS1palU6TC9LrvhXm1h4="
+    },
+    "dayjs@1.11.13-43089b0559103e3c": {
+      "name": "dayjs",
+      "global": "dayjs",
+      "version": "1.11.13",
+      "integrity": "sha256-QwibBVkQPjyXy0m5Slw3wGvV33eUJHR7cBgP25sIoeg="
+    },
+    "lucide@0.468.0-6b0d4d083de20951": {
+      "name": "lucide",
+      "global": "lucide",
+      "version": "0.468.0",
+      "integrity": "sha256-aw1NCD3iCVFlUGxlfD6Tvvb62TBc2WzfjMi3jar8hCk="
+    },
+    "gridstack@12.3.3-8bace29b8058f293": {
+      "name": "gridstack",
+      "global": "GridStack",
+      "version": "12.3.3",
+      "integrity": "sha256-i6zim4BY8pP6QCi5HqSB2vMQ6QbPVcChoSM+3xEMY8A="
+    },
+    "exceljs@4.4.0-b5157a731d8c08f9": {
+      "name": "exceljs",
+      "global": "ExcelJS",
+      "version": "4.4.0",
+      "integrity": "sha256-tRV6cx2MCPl9QCq8qNafUOEBvwrM80jWxkQVU56WSF4="
+    }
+  }
+}

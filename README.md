@@ -42,6 +42,14 @@ docker build --platform linux/arm64 -f deploy/dsh-0.2.1/Dockerfile \
 - 空间可独立配置永不休眠或空闲一段时间后缩容到 0。
 - MCP 管理员可登记 Streamable HTTP MCP；平台管理员、空间负责人和运维者可将已启用 MCP 接入空间，控制面以 ConfigMap/Secret 注入 DSH 并刷新对应空间。
 
+## 应用开发
+
+[轻应用离线组件与旧应用兼容](docs/light-app-offline.md)介绍了如何在已有页面中加入图表、预览草稿和回退发布版本。
+
+## 模型用量统计
+
+平台管理员可在“治理 → 用量统计”按应用、接口或操作人查看 Token 消耗，追溯未归属的调用。详见[统计口径与升级检查](docs/usage-management.md)。
+
 ## 目录
 
 ```text

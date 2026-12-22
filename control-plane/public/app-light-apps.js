@@ -111,8 +111,9 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
           <h3>${esc(app.name)}</h3>
           <p>${esc(app.spaceName)}</p>
           <footer class="light-card-actions">
-            ${app.canDevelop ? `<button type="button" class="secondary" data-app="${app.id}">管理</button><button type="button" data-develop="${app.id}">开发</button>` : ''}
-            ${app.online && !app.canDevelop ? `<a class="secondary" href="${viewLink(app.id)}" target="_blank" rel="noopener">打开应用</a>` : ''}
+            ${app.canDevelop || app.canPublish ? `<button type="button" class="secondary" data-app="${app.id}">管理</button>` : ''}
+            ${app.canDevelop ? `<button type="button" data-develop="${app.id}">开发</button>` : ''}
+            ${app.online && !app.canDevelop && !app.canPublish ? `<a class="secondary" href="${viewLink(app.id)}" target="_blank" rel="noopener">打开应用</a>` : ''}
           </footer>
         </article>`).join('')}</div>` : `<div class="light-list-empty"><strong>${filtering ? '没有找到匹配的应用' : '暂无应用'}</strong>${filtering ? '<p>请调整搜索关键词或筛选条件。</p><button type="button" class="secondary" id="light-clear-filter">清除筛选</button>' : ''}</div>`
       results.querySelectorAll('[data-app],[data-develop]').forEach(button => {
@@ -186,6 +187,7 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
         <div class="light-page-title"><div class="light-detail-title"><h2>${esc(app.name)}</h2>${badge(app)}</div>
           <div class="light-detail-meta">
             <span>所属空间：${esc(app.spaceName)}</span>
+            ${app.libraries?.length ? `<span>草稿组件：${app.libraries.map(lib => esc(lib.global + ' ' + lib.version)).join('、')}</span>` : ''}
             <button type="button" data-records="releases">发布记录 (${app.releases.length})</button>
             ${app.canPublish ? `<button type="button" data-records="calls">最近调用 (${app.calls.length})</button>` : ''}
           </div>
@@ -213,7 +215,7 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
           ${app.pendingCapabilities ? '<span class="light-badge light-pending">能力变更待确认</span>' : ''}
           ${saved ? '<span class="light-badge is-live" role="status">授权已保存</span>' : ''}
         </header>
-        ${app.canConfigure ? configForm(app, esc) : `<p class="light-access-body">由平台管理员确认访问人员和空间登记的能力。${app.operations.length ? ' 已配置：' + esc(app.operations.join('、')) : ''}</p>`}
+        ${app.canConfigure ? configForm(app, esc) : `<p class="light-access-body">由本租户应用管理员或平台管理员确认访问人员和空间登记的能力。${app.operations.length ? ' 已配置：' + esc(app.operations.join('、')) : ''}</p>`}
       </section>
       <dialog class="light-record-dialog" aria-labelledby="light-record-title">
         <header class="light-panel-header light-record-header">
@@ -363,7 +365,7 @@ export function initLightApps({ root, request, esc, toast, confirmAction }) {
     }
     bind('#light-copy', () => copy('#light-url', '应用链接已复制'))
     bind('#light-publish', async () => {
-      if (app.pendingCapabilities) throw new Error('请先在访问与能力中确认空间登记的能力')
+      if (app.pendingCapabilities) throw new Error(app.canConfigure ? '请先在访问与能力中确认空间登记的能力' : '请联系应用管理员或平台管理员确认能力变更后再发布')
       if (!await confirmAction('发布当前草稿？', '授权人员将通过线上链接访问新版本。', '发布')) return
       await api(path + '/publish', 'POST', { revision: app.revision })
       await detail(id)

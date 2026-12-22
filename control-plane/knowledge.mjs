@@ -1,3 +1,4 @@
+import { knowledgeRecorder } from "./usage.mjs";
 import { spreadsheetSearch, spreadsheetSections } from "./knowledge-spreadsheet.mjs";
 import { wordSections } from "./knowledge-word.mjs";
 import { markdownSections, markdownWikiChunks, packSections } from "./knowledge-markdown.mjs";
@@ -575,8 +576,12 @@ export class Knowledge {
     }
   }
   async modelStatus(user, lib, probe = false) {
-    await this.library(user, lib, true);
-    return this.models.status(await this.settings(), probe);
+    const library = await this.library(user, lib, true);
+    const cfg = await this.settings();
+    cfg.recordUsage = knowledgeRecorder(this.pool, "knowledge-probe", {
+      library, tenantId: library.tenant_id, userId: user.id,
+    });
+    return this.models.status(cfg, probe);
   }
   async settings() {
     const config =
@@ -766,15 +771,11 @@ export class Knowledge {
   async search(scope, query, lib) {
     if (typeof query !== "string" || !query.trim() || query.length > 500)
       fail(400, "请输入 1～500 字检索内容");
-    let libs;
-    if (scope.user) {
-      if (!uuid(lib)) fail(400, "请选择知识库");
-      await this.library(scope.user, lib);
-      libs = [lib];
-    } else
-      libs = (await this.spaceLibraries(scope.space))
-        .filter((k) => !k.reason && (!lib || lib === k.id))
-        .map((k) => k.id);
+    if (scope.user && !uuid(lib)) fail(400, "请选择知识库");
+    const libraries = scope.user
+      ? [await this.library(scope.user, lib)]
+      : (await this.spaceLibraries(scope.space)).filter((k) => !k.reason && (!lib || lib === k.id));
+    const libs = libraries.map(k => k.id);
     if (!libs.length) return { results: [], message: "当前空间无可用知识库" };
     let results;
     try {
@@ -782,6 +783,10 @@ export class Knowledge {
       if (!results.length) {
         const cfg = await this.settings();
         const key = `${cfg.embeddingProvider}/${cfg.embeddingModel}`;
+        cfg.recordUsage = knowledgeRecorder(this.pool, "knowledge-search", {
+          library: libraries.length === 1 ? libraries[0] : null,
+          tenantId: libraries[0].tenant_id, spaceId: scope.space, userId: scope.user?.id,
+        });
         const q = vector(await this.models.embed(cfg, query));
         results = await this.tx((c) => vectorSearch(c, libs, key, q));
       }
@@ -965,7 +970,7 @@ export class Knowledge {
       const job = await this.tx(async (c) => {
         const r = (
           await c.query(
-            `SELECT v.*,d.library_id FROM knowledge_versions v JOIN knowledge_documents d ON d.id=v.document_id JOIN knowledge_libraries k ON k.id=d.library_id WHERE NOT d.deleted AND NOT k.deleted AND d.current_version=v.version AND (v.state='queued' OR (v.state='running' AND v.locked_at<now()-interval '10 minutes')) ORDER BY d.created_at FOR UPDATE OF v SKIP LOCKED LIMIT 1`,
+            `SELECT v.*,d.library_id,k.name AS library_name,k.tenant_id FROM knowledge_versions v JOIN knowledge_documents d ON d.id=v.document_id JOIN knowledge_libraries k ON k.id=d.library_id WHERE NOT d.deleted AND NOT k.deleted AND d.current_version=v.version AND (v.state='queued' OR (v.state='running' AND v.locked_at<now()-interval '10 minutes')) ORDER BY d.created_at FOR UPDATE OF v SKIP LOCKED LIMIT 1`,
           )
         ).rows[0];
         if (!r) return;
@@ -994,6 +999,10 @@ export class Knowledge {
       const structuredImport = supportsStructuredImport(job.filename);
       try {
         const cfg = await this.settings();
+        cfg.recordUsage = knowledgeRecorder(this.pool, job.stage === "parse" ? "knowledge-draft" : "knowledge-index", {
+          library: { id: job.library_id, name: job.library_name, tenant_id: job.tenant_id },
+          tenantId: job.tenant_id, requestId: job.lease,
+        });
         const options = savedOptions(job.processing_options);
         const progress = async (phase) =>
           this.pool.query(

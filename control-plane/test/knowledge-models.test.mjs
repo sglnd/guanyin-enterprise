@@ -178,3 +178,38 @@ test("enterprise models without credentials omit authorization during Wiki gener
     { authMode: "none" },
   );
 });
+
+test('direct light-app calls report provider usage once and keep missing counts unknown',async()=>{
+  const records=[]
+  const target={providerId:'p',model:'model',instruction:'private instruction'}
+  const response={choices:[{message:{content:'private output'}}]}
+  const usage={prompt_tokens:32,completion_tokens:4,prompt_tokens_details:{cached_tokens:12}}
+  await withResponses([{...response,usage},response,{usage}], async models=>{
+    const call=()=>models.lightApp(target,{text:'private input'},e=>records.push(e))
+    await call()
+    await call()
+    await assert.rejects(call(),/模型返回无效/)
+  })
+  assert.equal(records.length,3)
+  assert.equal(records[0].totalTokens,36)
+  assert.equal(records[0].cacheReadTokens,12)
+  assert.equal(records[1].quality,'unknown')
+  assert.equal(records[2].result,'error')
+  assert.equal(records[2].inputTokens,32)
+  assert.doesNotMatch(JSON.stringify(records),/private/)
+})
+
+test('knowledge counts each provider request including retries and embeddings without leaking content', async () => {
+  const calls=[]
+  const metered={...cfg,embeddingProvider:'p',embeddingModel:'model',recordUsage:e=>calls.push(e)}
+  await withResponses([
+    {...response('truncated','length'),usage:{total_tokens:24}},
+    {...response(valid),usage:{total_tokens:30}},
+    {data:[{embedding:[1,2]}],usage:{prompt_tokens:5,total_tokens:5}},
+  ],async models=>{
+    await models.draft(metered,'private input')
+    await models.embed(metered,'private document')
+  })
+  assert.deepEqual(calls.map(e=>e.totalTokens),[24,30,5])
+  assert.doesNotMatch(JSON.stringify(calls),/private|操作正文/)
+})
